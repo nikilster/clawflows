@@ -45,7 +45,8 @@ For each workflow that is due and hasn't run:
 
 1. Read the full `WORKFLOW.md`
 2. Execute it according to its instructions
-3. Append one JSONL line to `system/runs.jsonl` describing what you did:
+3. Increment the run count: `clawflows count-run <name>`
+4. Append one JSONL line to `system/runs.jsonl` describing what you did:
 
 ```bash
 cat >> system/runs.jsonl << 'EOF'
