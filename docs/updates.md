@@ -1,5 +1,11 @@
 # Updates
 
+## Sat, Nov 28
+
+- 🦞 **Caught up with the new OpenClaw** — Tested against OpenClaw 2026.11 and patched what broke: `clawflows uninstall` now removes the scheduler by job id (new OpenClaw said "banana?" to `--name`), and the scheduler check sees disabled jobs so you don't end up with two schedulers fighting over one banana 🍌
+- 🛠️ **Installer finishes what it starts** — The installer was quietly bailing halfway when the scheduler couldn't be added or when it called web `sync` while logged out. Now it warns and keeps going, syncs AGENTS.md with `sync-agent`, and stops pointing at the long-gone `dashboard` command 🍌
+- 🤫 **Scheduler speaks OpenClaw's quiet language** — When nothing is due, the scheduler now answers `NO_REPLY` instead of `HEARTBEAT_OK`, and web sync reports your real OpenClaw version instead of a commit hash in parentheses 🍌
+
 ## Sat, Mar 28
 
 - 🟢 **Fixed CI tests for `submit`** — The `submit` command was `die`-ing when it couldn't detect a GitHub remote or username, even though the workflow was already copied successfully. Now those PR automation failures are warnings, not fatal errors — because the banana is already in the basket, we just couldn't mail it yet! CI goes green for the first time in 5 commits 🍌

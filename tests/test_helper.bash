@@ -544,6 +544,33 @@ else
 fi
 exit 0
 EOF
+    elif [[ "$behavior" == "cron-json" || "$behavior" == "cron-json-remove-fails" ]]; then
+        # Simulates current OpenClaw: `cron list --all --json` returns jobs with
+        # ids (including a disabled scheduler), `cron remove` needs a job id.
+        local remove_exit=0
+        [[ "$behavior" == "cron-json-remove-fails" ]] && remove_exit=1
+        cat > "${TEST_TMPDIR}/bin/openclaw" << EOF
+#!/bin/bash
+echo "\$*" >> "${log_file}"
+if [[ "\$1" == "cron" && "\$2" == "list" ]]; then
+    if [[ "\$*" == *"--all"* && "\$*" == *"--json"* ]]; then
+        echo '{"jobs":[{"id":"job-other","name":"Memory Dreaming","enabled":true},{"id":"job-sched-1","name":"clawflows-scheduler","enabled":false}],"total":2}'
+    else
+        # Plain list hides disabled jobs
+        echo "job-other  Memory Dreaming"
+    fi
+elif [[ "\$1" == "cron" && "\$2" == "remove" ]]; then
+    # Real OpenClaw rejects --name; it only accepts a job id
+    if [[ "\$3" == --* ]]; then
+        echo 'OpenClaw does not recognize option "--name".' >&2
+        exit 1
+    fi
+    exit ${remove_exit}
+else
+    echo "Mock openclaw: \$*"
+fi
+exit 0
+EOF
     else
         cat > "${TEST_TMPDIR}/bin/openclaw" << EOF
 #!/bin/bash

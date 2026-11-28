@@ -51,3 +51,32 @@ teardown() {
     local count="${output}"
     [ "$count" -ge 4 ]
 }
+
+# ── OpenClaw compatibility ────────────────────────────────────────────────────
+
+@test "install.sh syncs AGENTS.md with sync-agent, not web sync" {
+    # `clawflows sync` is the ClawFlows.ai web sync and fails when logged out,
+    # which used to abort the installer under set -e.
+    run grep -E '"\$BIN_TARGET" sync( |$)' "$INSTALL_SCRIPT"
+    assert_failure
+    run grep '"$BIN_TARGET" sync-agent' "$INSTALL_SCRIPT"
+    assert_success
+}
+
+@test "install.sh checks for the scheduler including disabled jobs" {
+    run grep 'cron list --all --json' "$INSTALL_SCRIPT"
+    assert_success
+}
+
+@test "install.sh does not abort when scheduler setup fails" {
+    # cron add must be guarded by `if` so a failure warns instead of exiting
+    run grep 'if "$OPENCLAW" cron add' "$INSTALL_SCRIPT"
+    assert_success
+    run grep 'Could not set up the scheduler' "$INSTALL_SCRIPT"
+    assert_success
+}
+
+@test "install.sh does not reference removed dashboard command" {
+    run grep 'clawflows dashboard' "$INSTALL_SCRIPT"
+    assert_failure
+}

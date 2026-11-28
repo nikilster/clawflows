@@ -45,6 +45,38 @@ _find_openclaw() {
   done
 }
 
+# ── Scheduler automation helpers ────────────────────────────────────────────
+# OpenClaw's `cron list` hides disabled jobs unless --all is passed, and
+# `cron remove` only accepts a job id (not a name), so look jobs up by name.
+
+# Raw job listing: JSON incl. disabled jobs; falls back to the plain table
+# on OpenClaw versions that don't support --all/--json.
+_scheduler_list() {
+  local oc="$1"
+  "$oc" cron list --all --json </dev/null 2>/dev/null \
+    || "$oc" cron list </dev/null 2>/dev/null \
+    || true
+}
+
+_scheduler_exists() {
+  _scheduler_list "$1" | grep -q "clawflows-scheduler"
+}
+
+# Print the id of every clawflows-scheduler job, one per line
+_scheduler_job_ids() {
+  _scheduler_list "$1" | python3 -c '
+import sys, json
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+jobs = data.get("jobs", []) if isinstance(data, dict) else data
+for job in jobs:
+    if isinstance(job, dict) and job.get("name") == "clawflows-scheduler" and job.get("id"):
+        print(job["id"])
+' 2>/dev/null || true
+}
+
 # ── registry.json Helpers ──────────────────────────────────────────────────
 
 _json_read() {
@@ -728,7 +760,7 @@ cmd_enable() {
   if [ -n "$schedule" ]; then
     local oc
     oc="$(_find_openclaw)"
-    if [ -n "$oc" ] && ! "$oc" cron list </dev/null 2>/dev/null | grep -q "clawflows-scheduler"; then
+    if [ -n "$oc" ] && ! _scheduler_exists "$oc"; then
       "$oc" cron add \
         --name "clawflows-scheduler" \
         --cron "*/15 * * * *" \
@@ -973,8 +1005,23 @@ cmd_uninstall() {
   local oc
   oc="$(_find_openclaw)"
   if [ -n "$oc" ]; then
-    "$oc" cron remove --name "clawflows-scheduler" </dev/null >/dev/null 2>&1 || true
-    echo "  Removed scheduler cron"
+    local job_id found=0 removed=0
+    while read -r job_id; do
+      [ -n "$job_id" ] || continue
+      found=$((found + 1))
+      if "$oc" cron remove "$job_id" </dev/null >/dev/null 2>&1; then
+        removed=$((removed + 1))
+      fi
+    done <<< "$(_scheduler_job_ids "$oc")"
+    if [ "$found" -eq 0 ]; then
+      echo "  No scheduler cron found (nothing to remove)"
+    elif [ "$removed" -eq "$found" ]; then
+      echo "  Removed scheduler cron"
+    else
+      echo "  ⚠️  Could not remove the scheduler cron. Remove it manually:"
+      echo "     openclaw cron list --all   # find clawflows-scheduler"
+      echo "     openclaw cron remove <id>"
+    fi
   fi
 
   echo ""
@@ -2204,7 +2251,10 @@ try:
 except: pass
 try:
     v = subprocess.run(["openclaw", "--version"], capture_output=True, text=True).stdout.strip()
-    if v: env["openclaw_version"] = v.split()[-1] if " " in v else v
+    # Output looks like "OpenClaw 2026.11.11 (a257c0f)" — keep just the version
+    import re
+    m = re.search(r"\d+(?:\.\d+)+[\w.-]*", v)
+    if v: env["openclaw_version"] = m.group(0) if m else v
 except: pass
 print(json.dumps(env))
 ' 2>/dev/null)" || env_json="{}"

@@ -134,8 +134,8 @@ teardown() {
 # Uninstall + Scheduler Cron Removal Tests
 # ============================================================================
 
-@test "uninstall: removes scheduler cron when openclaw is available" {
-    mock_openclaw "success"
+@test "uninstall: removes scheduler cron by job id" {
+    mock_openclaw "cron-json"
     setup_agents_md
 
     run_clawflows uninstall <<< "y"
@@ -143,9 +143,51 @@ teardown() {
     assert_success
     assert_output --partial "Removed scheduler cron"
 
+    # OpenClaw's `cron remove` takes a job id, not --name
     run cat "${TEST_TMPDIR}/openclaw.log"
-    assert_output --partial "cron remove"
-    assert_output --partial "clawflows-scheduler"
+    assert_output --partial "cron list --all --json"
+    assert_output --partial "cron remove job-sched-1"
+    refute_output --partial "--name"
+    refute_output --partial "cron remove job-other"
+}
+
+@test "uninstall: reports when no scheduler cron exists" {
+    mock_openclaw "success"
+    setup_agents_md
+
+    run_clawflows uninstall <<< "y"
+
+    assert_success
+    assert_output --partial "No scheduler cron found"
+    refute_output --partial "Removed scheduler cron"
+
+    run cat "${TEST_TMPDIR}/openclaw.log"
+    refute_output --partial "cron remove"
+}
+
+@test "uninstall: does not claim success when cron removal fails" {
+    mock_openclaw "cron-json-remove-fails"
+    setup_agents_md
+
+    run_clawflows uninstall <<< "y"
+
+    assert_success
+    refute_output --partial "Removed scheduler cron"
+    assert_output --partial "Could not remove the scheduler cron"
+    assert_output --partial "openclaw cron remove <id>"
+}
+
+@test "enable: does not duplicate a disabled scheduler cron" {
+    # Disabled jobs are hidden from plain `cron list`; --all must be used
+    mock_openclaw "cron-json"
+    create_community_workflow "morning-brief" "☀️" "Morning briefing" "7am"
+
+    run_clawflows enable morning-brief
+
+    assert_success
+    run cat "${TEST_TMPDIR}/openclaw.log"
+    assert_output --partial "cron list --all --json"
+    refute_output --partial "cron add"
 }
 
 @test "uninstall: skips cron removal when openclaw is missing" {

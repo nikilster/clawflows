@@ -188,17 +188,27 @@ else
 fi
 
 if [ -n "$OPENCLAW" ]; then
-  if "$OPENCLAW" cron list </dev/null 2>/dev/null | grep -q "clawflows-scheduler"; then
+  # --all includes disabled jobs (hidden by default); fall back to the plain
+  # list on OpenClaw versions without --all/--json.
+  scheduler_jobs="$("$OPENCLAW" cron list --all --json </dev/null 2>/dev/null \
+    || "$OPENCLAW" cron list </dev/null 2>/dev/null || true)"
+  if printf '%s' "$scheduler_jobs" | grep -q "clawflows-scheduler"; then
     ok "Scheduler already running"
   else
     info "Setting up auto-scheduler..."
-    "$OPENCLAW" cron add \
+    if "$OPENCLAW" cron add \
       --name "clawflows-scheduler" \
       --cron "*/15 * * * *" \
       --session isolated \
       --message "Read and execute $INSTALL_DIR/system/scheduler.md" \
-      --no-deliver </dev/null >/dev/null 2>&1
-    ok "Scheduler running (checks every 15 min)"
+      --no-deliver </dev/null >/dev/null 2>&1; then
+      ok "Scheduler running (checks every 15 min)"
+    else
+      # Don't abort the install — common causes are the Gateway not running
+      # or no model configured yet. Enabling a scheduled workflow retries.
+      warn "Could not set up the scheduler (is the OpenClaw Gateway running and a model configured?)"
+      warn "It will be retried when you enable a scheduled workflow"
+    fi
   fi
 else
   warn "openclaw not found — skipping scheduler"
@@ -261,8 +271,11 @@ fi
 AGENTS_MD="${AGENTS_MD:-$_oc_workspace/AGENTS.md}"
 
 if [ -f "$AGENTS_MD" ]; then
-  "$BIN_TARGET" sync >/dev/null 2>&1
-  ok "Agent synced"
+  if "$BIN_TARGET" sync-agent >/dev/null 2>&1; then
+    ok "Agent synced"
+  else
+    warn "Could not sync AGENTS.md — run: clawflows sync-agent"
+  fi
 else
   info "No AGENTS.md found — skipping sync"
 fi
@@ -338,9 +351,9 @@ if [ -t 1 ]; then
   echo ""
   printf "  ${BOLD}🚀 Try It Now${RESET}\n"
   echo ""
-  printf "  Browse all workflows in your browser:\n"
+  printf "  Browse workflows from ClawFlows.ai:\n"
   echo ""
-  printf "    ${CYAN}clawflows dashboard${RESET}\n"
+  printf "    ${CYAN}clawflows explore${RESET}\n"
   echo ""
   printf "  Or run your first workflow:\n"
   echo ""
