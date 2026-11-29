@@ -39,13 +39,13 @@ teardown() {
     assert_output --partial "Detailed description here"
 }
 
-@test "create --from-json: auto-enables new workflow" {
+@test "create --from-json: new workflow is on right away" {
     local json='{"name": "auto-enabled", "summary": "Auto enable test", "description": "Should be enabled"}'
 
     run_clawflows create --from-json "$json"
 
     assert_success
-    assert_output --partial "auto-enabled enabled"
+    assert_output --partial "auto-enabled is on"
     assert_workflow_enabled "auto-enabled"
 }
 
@@ -127,7 +127,8 @@ teardown() {
 }
 
 @test "create --from-json: with empty json fails" {
-    run_clawflows create --from-json ""
+    # Close stdin so this never waits on input, wherever the suite is run
+    run_clawflows create --from-json "" </dev/null
 
     assert_failure
     assert_output --partial "No JSON provided"

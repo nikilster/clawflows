@@ -8,11 +8,12 @@ Never modify `clawflows/registry.json` directly. Always use CLI commands to mana
 
 | What you want to do | How to do it |
 |---------------------|--------------|
-| **Create a new workflow** | `clawflows create --from-json '{...}'` — creates in `created/` and auto-enables |
+| **Create a new workflow** | `clawflows create --from-json '{...}'` — creates in `created/` and it's on right away |
 | **Edit an existing workflow** | Edit the source file in `clawflows/created/<name>/WORKFLOW.md` |
 | **Customize an installed workflow** | `clawflows edit <name>` — copies to `created/` for safe editing |
-| **Enable a workflow** | `clawflows enable <name>` — adds to the registry |
-| **Disable a workflow** | `clawflows disable <name>` — removes from the registry (source file is preserved) |
+| **Pause a workflow** | `clawflows pause <name>` — stops scheduled runs; it still runs when asked |
+| **Resume a workflow** | `clawflows resume <name>` — starts scheduled runs again |
+| **Remove a workflow** | `clawflows delete <name> --yes` — works for created and installed workflows |
 
 **Why this matters:** Editing the registry JSON directly can cause inconsistencies. The CLI ensures proper tracking of workflow metadata, paths, and versions.
 
@@ -40,7 +41,7 @@ clawflows create --from-json '{
 }'
 ```
 
-This command creates the workflow, **auto-enables it**, and syncs AGENTS.md. You do NOT need to run `clawflows enable` separately. After running this, **re-read your AGENTS.md** to see the new workflow in your enabled list.
+This command creates the workflow, **turns it on**, and syncs AGENTS.md. There is no separate enable step. After running this, **re-read your AGENTS.md** to see the new workflow in your enabled list.
 
 #### JSON Fields
 
@@ -63,7 +64,7 @@ After creating the workflow:
 4. Repeat until they're happy
 5. **After any edits, run `clawflows sync`** to publish the changes to ClawFlows.ai. Create auto-syncs, but file edits do not.
 
-The workflow is created in `clawflows/created/` and automatically enabled. AGENTS.md is updated so you know about it. Created workflows are safe from updates.
+The workflow is created in `clawflows/created/` and is on right away. AGENTS.md is updated so you know about it. Created workflows are safe from updates.
 
 ### Example Conversation
 
@@ -95,7 +96,7 @@ Send me a friendly reminder to stretch and take a quick break from the desk.
 
 ---
 
-It's enabled and will run 5 times during work hours. Want to tweak anything?"
+It's on and will run 5 times during work hours. Want to tweak anything?"
 
 User: "can you add a tip about a specific stretch each time?"
 
@@ -293,7 +294,7 @@ source config.env
 ` ` `
 ```
 
-The agent will prompt users to fill in their values when they enable the workflow.
+The agent will prompt users to fill in their values when they add the workflow.
 
 ## Optional: Scripts
 
@@ -322,7 +323,7 @@ Keep scripts simple and well-commented. The agent will execute them as instructe
 
 ## Keep Workflows Generic
 
-Write workflows so any user can enable them without editing. Never hardcode personal details — let the workflow discover them at runtime.
+Write workflows so any user can use them without editing. Never hardcode personal details — let the workflow discover them at runtime.
 
 **Don't hardcode:**
 - Names, locations, timezones

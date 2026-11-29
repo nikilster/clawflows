@@ -48,12 +48,12 @@ teardown() {
 # After Enabling Section (Service Dependency Check)
 # ============================================================================
 
-@test "build_block: includes after enabling section" {
+@test "build_block: includes after creating or installing section" {
     run_clawflows sync-agent
 
     assert_success
     run cat "$AGENTS_MD"
-    assert_output --partial "### After Enabling or Creating a Workflow"
+    assert_output --partial "### After Creating or Installing a Workflow"
 }
 
 @test "build_block: instructs agent to check for skill references" {
@@ -164,15 +164,15 @@ teardown() {
     assert_output --partial "### Sharing Workflows"
 }
 
-@test "build_block: shows no workflows message when none enabled" {
+@test "build_block: shows no workflows message when there are none" {
     run_clawflows sync-agent
 
     assert_success
     run cat "$AGENTS_MD"
-    assert_output --partial "No workflows enabled yet"
+    assert_output --partial "No workflows yet"
 }
 
-@test "build_block: lists enabled workflows" {
+@test "build_block: lists your workflows" {
     create_community_workflow "test-wf" "🧪" "A test workflow"
     enable_workflow "test-wf"
 
@@ -180,7 +180,7 @@ teardown() {
 
     assert_success
     run cat "$AGENTS_MD"
-    assert_output --partial "### Enabled Workflows"
+    assert_output --partial "### Your Workflows"
     assert_output --partial "test-wf"
     assert_output --partial "A test workflow"
 }

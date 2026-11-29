@@ -22,12 +22,12 @@ teardown() {
     # Add a broken entry to the registry (points to non-existent path)
     python3 -c "
 import json
-data = json.load(open('${REGISTRY_FILE}'))
+data = json.load(open('${CLAWFLOWS_JSON}'))
 data.append({'name': 'broken-workflow', 'schedule': '', 'path': 'community/999/broken-workflow', 'source': 'community', 'created_at': '2026-01-01T00:00:00Z'})
-json.dump(data, open('${REGISTRY_FILE}', 'w'), indent=2)
+json.dump(data, open('${CLAWFLOWS_JSON}', 'w'), indent=2)
 "
 
-    run_clawflows list enabled
+    run_clawflows list
 
     assert_success
     assert_output --partial "valid-workflow"
@@ -37,9 +37,9 @@ json.dump(data, open('${REGISTRY_FILE}', 'w'), indent=2)
     # Add a broken entry to the registry
     python3 -c "
 import json
-data = json.load(open('${REGISTRY_FILE}'))
+data = json.load(open('${CLAWFLOWS_JSON}'))
 data.append({'name': 'broken-workflow', 'schedule': '', 'path': 'community/999/broken-workflow', 'source': 'community', 'created_at': '2026-01-01T00:00:00Z'})
-json.dump(data, open('${REGISTRY_FILE}', 'w'), indent=2)
+json.dump(data, open('${CLAWFLOWS_JSON}', 'w'), indent=2)
 "
 
     run_clawflows run broken-workflow
@@ -55,9 +55,9 @@ json.dump(data, open('${REGISTRY_FILE}', 'w'), indent=2)
     # Add a broken entry
     python3 -c "
 import json
-data = json.load(open('${REGISTRY_FILE}'))
+data = json.load(open('${CLAWFLOWS_JSON}'))
 data.append({'name': 'broken-workflow', 'schedule': '', 'path': 'community/999/broken-workflow', 'source': 'community', 'created_at': '2026-01-01T00:00:00Z'})
-json.dump(data, open('${REGISTRY_FILE}', 'w'), indent=2)
+json.dump(data, open('${CLAWFLOWS_JSON}', 'w'), indent=2)
 "
     touch "$AGENTS_MD"
 
@@ -69,16 +69,16 @@ json.dump(data, open('${REGISTRY_FILE}', 'w'), indent=2)
     refute_output --partial "broken-workflow"
 }
 
-@test "broken registry: disable removes broken entry" {
+@test "broken registry: delete removes broken entry" {
     # Add a broken entry to the registry
     python3 -c "
 import json
-data = json.load(open('${REGISTRY_FILE}'))
+data = json.load(open('${CLAWFLOWS_JSON}'))
 data.append({'name': 'broken-workflow', 'schedule': '', 'path': 'community/999/broken-workflow', 'source': 'community', 'created_at': '2026-01-01T00:00:00Z'})
-json.dump(data, open('${REGISTRY_FILE}', 'w'), indent=2)
+json.dump(data, open('${CLAWFLOWS_JSON}', 'w'), indent=2)
 "
 
-    run_clawflows disable broken-workflow
+    run_clawflows delete broken-workflow --yes
 
     assert_success
     assert_workflow_not_enabled "broken-workflow"

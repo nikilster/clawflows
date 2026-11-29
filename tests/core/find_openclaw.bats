@@ -45,18 +45,16 @@ teardown() {
 }
 
 # ============================================================================
-# Enable + Scheduler Cron Auto-Setup Tests
+# Scheduler Cron Auto-Setup Tests
 # ============================================================================
 
-@test "enable: sets up scheduler cron when enabling a scheduled workflow" {
+@test "scheduler: sets up scheduler cron when a scheduled workflow is added" {
     mock_openclaw "success"
     create_community_workflow "morning-brief" "☀️" "Morning briefing" "7am"
 
-    run_clawflows enable morning-brief
+    run_clawflows sync-agent
 
     assert_success
-    assert_output --partial "morning-brief enabled"
-    assert_output --partial "Runs daily at"
 
     # Verify cron add was called
     assert [ -f "${TEST_TMPDIR}/openclaw.log" ]
@@ -65,15 +63,14 @@ teardown() {
     assert_output --partial "clawflows-scheduler"
 }
 
-@test "enable: does not set up scheduler for on-demand workflow" {
+@test "scheduler: does not set up scheduler for on-demand workflow" {
     mock_openclaw "success"
     create_community_workflow "test-workflow" "🧪" "Test workflow"
     # No schedule field
 
-    run_clawflows enable test-workflow
+    run_clawflows sync-agent
 
     assert_success
-    assert_output --partial "test-workflow enabled"
     refute_output --partial "scheduler started"
 
     # cron add should not have been called
@@ -83,14 +80,13 @@ teardown() {
     fi
 }
 
-@test "enable: skips scheduler setup when cron already exists" {
+@test "scheduler: skips scheduler setup when cron already exists" {
     mock_openclaw "cron-exists"
     create_community_workflow "morning-brief" "☀️" "Morning briefing" "7am"
 
-    run_clawflows enable morning-brief
+    run_clawflows sync-agent
 
     assert_success
-    assert_output --partial "morning-brief enabled"
     refute_output --partial "scheduler started"
 
     # cron list was called but cron add should not have been
@@ -99,33 +95,31 @@ teardown() {
     refute_output --partial "cron add"
 }
 
-@test "enable: skips scheduler when openclaw is missing" {
+@test "scheduler: skips scheduler when openclaw is missing" {
     mock_openclaw "missing"
     create_community_workflow "morning-brief" "☀️" "Morning briefing" "7am"
 
-    run_clawflows enable morning-brief
+    run_clawflows sync-agent
 
     assert_success
-    assert_output --partial "morning-brief enabled"
     refute_output --partial "scheduler started"
 
     # No log file since openclaw was never called
     assert [ ! -f "${TEST_TMPDIR}/openclaw.log" ]
 }
 
-@test "enable: scheduler setup is idempotent across multiple scheduled workflows" {
+@test "scheduler: scheduler setup is idempotent across multiple scheduled workflows" {
     mock_openclaw "success"
     create_community_workflow "morning-brief" "☀️" "Morning briefing" "7am"
     create_community_workflow "evening-check" "🌙" "Evening check" "5pm"
 
-    run_clawflows enable morning-brief
+    run_clawflows sync-agent
     assert_success
-    assert_output --partial "Runs daily at"
 
-    # Second enable — mock still returns no cron (fresh mock), so it will set up again
+    # Second command — mock still returns no cron (fresh mock), so it will set up again
     # In real usage, cron list would return the existing job after first add
     mock_openclaw "cron-exists"
-    run_clawflows enable evening-check
+    run_clawflows sync-agent
     assert_success
     refute_output --partial "scheduler started"
 }
@@ -190,11 +184,11 @@ teardown() {
     refute_output --partial "Removed scheduler cron"
 }
 
-@test "enable: finds the scheduler in a very large job list" {
+@test "scheduler: finds the scheduler in a very large job list" {
     mock_openclaw "cron-json-large"
     create_community_workflow "morning-brief" "☀️" "Morning briefing" "7am"
 
-    run_clawflows enable morning-brief
+    run_clawflows sync-agent
 
     assert_success
     run cat "${TEST_TMPDIR}/openclaw.log"
@@ -212,12 +206,12 @@ teardown() {
     assert_output --partial "cron remove job-sched-1"
 }
 
-@test "enable: does not duplicate a disabled scheduler cron" {
+@test "scheduler: does not duplicate a disabled scheduler cron" {
     # Disabled jobs are hidden from plain `cron list`; --all must be used
     mock_openclaw "cron-json"
     create_community_workflow "morning-brief" "☀️" "Morning briefing" "7am"
 
-    run_clawflows enable morning-brief
+    run_clawflows sync-agent
 
     assert_success
     run cat "${TEST_TMPDIR}/openclaw.log"

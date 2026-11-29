@@ -111,7 +111,10 @@ _json_add() {
 import sys, json
 data = json.load(sys.stdin)
 entry = json.loads('$entry_json')
-# Remove existing entry with same name
+# Replace any existing entry with the same name, keeping its paused state
+for old in data:
+    if old.get('name') == entry.get('name') and old.get('paused') and 'paused' not in entry:
+        entry['paused'] = True
 data = [e for e in data if e.get('name') != entry.get('name')]
 data.append(entry)
 with open('$tmpfile', 'w') as f:
@@ -134,11 +137,46 @@ with open('$tmpfile', 'w') as f:
   mv "$tmpfile" "$CLAWFLOWS_JSON"
 }
 
-_json_is_enabled() {
+_json_has() {
   local name="$1"
   local result
   result="$(_json_find "$name")"
   [ -n "$result" ]
+}
+
+_json_is_paused() {
+  local name="$1"
+  local result
+  result="$(python3 -c "
+import sys, json
+for entry in json.load(sys.stdin):
+    if entry.get('name') == '$name' and entry.get('paused'):
+        print('yes')
+        break
+" <<< "$(_json_read)" 2>/dev/null)"
+  [ "$result" = "yes" ]
+}
+
+# Set or clear the paused flag on a registry entry. Usage: _json_set_paused <name> true|false
+_json_set_paused() {
+  local name="$1"
+  local paused="$2"
+  local tmpfile
+  tmpfile="$(mktemp)"
+  python3 -c "
+import sys, json
+data = json.load(sys.stdin)
+for entry in data:
+    if entry.get('name') == '$name':
+        if '$paused' == 'true':
+            entry['paused'] = True
+        else:
+            entry.pop('paused', None)
+        break
+with open('$tmpfile', 'w') as f:
+    json.dump(data, f, indent=2)
+" <<< "$(_json_read)" 2>/dev/null
+  mv "$tmpfile" "$CLAWFLOWS_JSON"
 }
 
 _json_increment_run_count() {
@@ -171,9 +209,7 @@ cmd_help() {
   printf "\nUsage: ${H}clawflows${R} [command] [args]\n"
 
   printf "\n${H}📋 Browsing${R}\n"
-  printf "  ${CMD}list${R}                 Show all workflows (enabled + available)\n"
-  printf "  ${CMD}list enabled${R}         Show only enabled workflows\n"
-  printf "  ${CMD}list available${R}       Show only available workflows\n"
+  printf "  ${CMD}list${R}                 Show your workflows (paused ones are marked)\n"
 
   printf "\n${H}✨ Creating${R}\n"
   printf "  ${CMD}create${R}               Create a new workflow (interactive)\n"
@@ -185,12 +221,12 @@ cmd_help() {
   printf "  ${CMD}logs ${M}[name] [date]${R}   Show recent run logs\n"
 
   printf "\n${H}🔧 Managing${R}\n"
-  printf "  ${CMD}enable ${M}<name>${R}        Turn on a workflow\n"
-  printf "  ${CMD}disable ${M}<name>${R}       Turn off a workflow\n"
+  printf "  ${CMD}pause ${M}<name>${R}         Stop scheduled runs (you can still run it yourself)\n"
+  printf "  ${CMD}resume ${M}<name>${R}        Start scheduled runs again\n"
   printf "  ${CMD}edit ${M}<name>${R}          Copy an installed workflow to created/ for editing\n"
   printf "  ${CMD}open ${M}<name>${R}          Open a workflow in your editor\n"
   printf "  ${CMD}validate ${M}<name>${R}      Check a workflow has required fields\n"
-  printf "  ${CMD}delete ${M}<name> [--yes]${R}  Delete a workflow locally and from the server\n"
+  printf "  ${CMD}delete ${M}<name> [--yes]${R}  Remove a workflow (yours: also from the server)\n"
 
   printf "\n${H}📤 Sharing${R}\n"
   printf "  ${CMD}share ${M}<name>${R}         Show shareable text for a workflow\n"
@@ -198,7 +234,7 @@ cmd_help() {
   printf "  ${CMD}import ${M}<url>${R}         Install a workflow from a URL (gist, GitHub, any HTTPS)\n"
 
   printf "\n${H}💾 Backup${R}\n"
-  printf "  ${CMD}backup${R}               Back up created workflows and enabled list\n"
+  printf "  ${CMD}backup${R}               Back up created workflows and the registry\n"
   printf "  ${CMD}restore${R}              Restore from a backup\n"
 
   printf "\n${H}🌐 ClawFlows.ai${R}\n"
@@ -222,19 +258,20 @@ cmd_help() {
   printf "  ${CMD}clawflows run send-morning-briefing${R}     ${M}Run a workflow right now${R}\n"
   printf "  ${CMD}clawflows create${R}                        ${M}Create a new workflow${R}\n"
   printf "  ${CMD}clawflows list${R}                          ${M}See everything${R}\n"
-  printf "  ${CMD}clawflows enable send-morning-briefing${R}  ${M}Turn on morning briefings${R}\n"
+  printf "  ${CMD}clawflows pause send-morning-briefing${R}   ${M}Stop the scheduled briefings${R}\n"
   printf "  ${CMD}clawflows edit send-morning-briefing${R}    ${M}Make your own version${R}\n"
   printf "  ${CMD}clawflows open send-morning-briefing${R}    ${M}Open in your editor${R}\n"
-  printf "  ${CMD}clawflows disable check-x${R}               ${M}Turn off X/Twitter workflow${R}\n"
+  printf "  ${CMD}clawflows resume send-morning-briefing${R}  ${M}Start them again${R}\n"
+  printf "  ${CMD}clawflows delete check-x --yes${R}          ${M}Remove a workflow${R}\n"
   printf "  ${CMD}clawflows validate my-workflow${R}          ${M}Check your workflow is valid${R}\n"
 
   printf "\n${H}How it works${R}\n"
   printf "  Clawflows live in ~/.openclaw/workspace/clawflows/clawflows/\n"
   printf "  ${M}•${R} created/              — your own clawflows\n"
   printf "  ${M}•${R} community/            — installed from clawflows.ai\n"
-  printf "  ${M}•${R} registry.json         — tracks enabled workflows\n"
-  printf "\n  When you enable a workflow, it's added to registry.json.\n"
-  printf "  Disable removes it from registry.json — your files are never deleted.\n"
+  printf "  ${M}•${R} registry.json         — tracks your workflows (schedule, paused, run count)\n"
+  printf "\n  A workflow you have is on: create or install one and it just works.\n"
+  printf "  Pause stops its scheduled runs; delete removes it.\n"
   printf "\n  Use 'edit' to copy a community workflow to created/ so you\n"
   printf "  can modify it. Use 'open' to open any workflow in your editor.\n"
 
@@ -292,6 +329,8 @@ _find_workflow() {
       [ -d "$agent_dir$name" ] && echo "$agent_dir$name" && return
     done
   fi
+  # Not found is an empty result, not a failure (callers run under set -e)
+  return 0
 }
 
 # Build a line for a workflow: emoji + name + source
@@ -318,7 +357,8 @@ _workflow_line() {
 _create_from_json() {
   local json="$1"
 
-  if [ -z "$json" ]; then
+  # Read piped JSON, but never sit waiting on a keyboard
+  if [ -z "$json" ] && [ ! -t 0 ]; then
     json="$(cat)"
   fi
 
@@ -397,8 +437,8 @@ $description
 
   echo "✓ Created $workflow_dir/WORKFLOW.md"
 
-  # Auto-enable it
-  cmd_enable "$name"
+  # A workflow you have is on
+  _register_workflow "$name"
 
   # Show how to use it
   echo ""
@@ -556,8 +596,8 @@ $description
   echo "  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
   echo ""
 
-  # Auto-enable
-  cmd_enable "$name"
+  # A workflow you have is on
+  _register_workflow "$name"
 
   echo ""
   echo "  Your workflow is ready!"
@@ -576,15 +616,18 @@ $description
 }
 
 cmd_list() {
-  local filter="${1:-all}"
   local name dir found=false
-  local enabled_lines=()
-  local available_lines=()
+  local lines=()
+  local paused_count=0
   local seen_names=""
 
-  # Read registry.json to know which workflows are enabled
-  local clawflows_data
+  # One read of registry.json: which workflows are paused, and community usernames
+  local clawflows_data paused_names
   clawflows_data="$(_json_read)"
+  paused_names=" $(python3 -c "
+import sys, json
+print(' '.join(e.get('name', '') for e in json.loads(sys.argv[1]) if e.get('paused')))
+" "$clawflows_data" 2>/dev/null || true) "
 
   # Collect created workflows
   for dir in "$CREATED_DIR"/*/; do
@@ -594,11 +637,13 @@ cmd_list() {
     seen_names="$seen_names $name "
     found=true
 
-    if _json_is_enabled "$name"; then
-      enabled_lines+=("$(_workflow_line "$dir" "created")")
-    else
-      available_lines+=("$(_workflow_line "$dir" "created")")
-    fi
+    case "$paused_names" in
+      *" $name "*)
+        lines+=("$(_workflow_line "$dir" "created")  ⏸ paused")
+        ((paused_count++)) || true
+        ;;
+      *) lines+=("$(_workflow_line "$dir" "created")") ;;
+    esac
   done
 
   # Collect community workflows (from web)
@@ -607,7 +652,6 @@ cmd_list() {
       [ -d "$agent_dir" ] || continue
       local agent_id_name
       agent_id_name="$(basename "$agent_dir")"
-      # Get username from registry.json if enabled, otherwise from .agent.json
       for dir in "$agent_dir"*/; do
         [ -d "$dir" ] || continue
         name="$(basename "$dir")"
@@ -618,7 +662,7 @@ cmd_list() {
         found=true
 
         local agent_label
-        # Try to get username from registry.json
+        # Username from registry.json, otherwise from .agent.json
         local reg_username
         reg_username="$(python3 -c "
 import sys, json
@@ -636,57 +680,97 @@ for e in data:
           agent_label="@$agent_id_name"
         fi
 
-        if _json_is_enabled "$name"; then
-          enabled_lines+=("$(_workflow_line "$dir" "$agent_label")")
-        else
-          available_lines+=("$(_workflow_line "$dir" "$agent_label")")
-        fi
+        case "$paused_names" in
+          *" $name "*)
+            lines+=("$(_workflow_line "$dir" "$agent_label")  ⏸ paused")
+            ((paused_count++)) || true
+            ;;
+          *) lines+=("$(_workflow_line "$dir" "$agent_label")") ;;
+        esac
       done
     done
   fi
 
   if ! $found; then
     echo ""
-    echo "  No workflows found."
+    echo "  No workflows yet."
     echo ""
-    echo "  Browse workflows at https://clawflows.ai"
+    echo "  Create one with 'clawflows create' or browse https://clawflows.ai"
     echo ""
     return
   fi
 
-  if [ "$filter" = "all" ] || [ "$filter" = "enabled" ]; then
-    if [ ${#enabled_lines[@]} -gt 0 ]; then
-      echo ""
-      echo "  Enabled (${#enabled_lines[@]})"
-      echo "  ──────────"
-      for line in "${enabled_lines[@]}"; do
-        echo "$line"
-      done
-    fi
-    if [ "$filter" = "enabled" ] && [ ${#enabled_lines[@]} -eq 0 ]; then
-      echo ""
-      echo "  No workflows enabled yet."
-      echo "  Run 'clawflows list' to see what's available."
-    fi
+  echo ""
+  if [ "$paused_count" -gt 0 ]; then
+    echo "  Your workflows (${#lines[@]}, $paused_count paused)"
+  else
+    echo "  Your workflows (${#lines[@]})"
   fi
-
-  if [ "$filter" = "all" ] || [ "$filter" = "available" ]; then
-    if [ ${#available_lines[@]} -gt 0 ]; then
-      echo ""
-      echo "  Available (${#available_lines[@]})"
-      echo "  ─────────────"
-      for line in "${available_lines[@]}"; do
-        echo "$line"
-      done
-    fi
-  fi
+  echo "  ──────────────"
+  for line in "${lines[@]}"; do
+    echo "$line"
+  done
 
   echo ""
-  echo "  clawflows enable <name>    Turn on a workflow"
-  echo "  clawflows disable <name>   Turn off a workflow"
+  echo "  clawflows pause <name>     Stop scheduled runs (you can still run it)"
+  echo "  clawflows resume <name>    Start scheduled runs again"
+  echo "  clawflows delete <name>    Remove a workflow"
 }
 
-cmd_enable() {
+# Add a workflow's entry to registry.json. Silent, no AGENTS.md sync.
+# Having an entry means the workflow is on.
+_register_entry() {
+  local name="$1"
+  local source_dir
+  source_dir="$(_find_workflow "$name")"
+  [ -n "$source_dir" ] || return 1
+
+  local wf_file="$source_dir/WORKFLOW.md"
+  local schedule source rel_path
+  schedule="$(get_field "$wf_file" schedule)"
+
+  local entry_json
+  local now
+  now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+  case "$source_dir" in
+    "$COMMUNITY_DIR"/*)
+      # Extract agent_id from path: community/<agent_id>/<slug>
+      local agent_id username
+      agent_id="$(echo "$source_dir" | sed "s|$COMMUNITY_DIR/||" | cut -d/ -f1)"
+      rel_path="community/$agent_id/$name"
+      username=""
+      if [ -f "$COMMUNITY_DIR/$agent_id/.agent.json" ]; then
+        username="$(python3 -c 'import sys,json; print(json.load(sys.stdin).get("username",""))' < "$COMMUNITY_DIR/$agent_id/.agent.json" 2>/dev/null)"
+      fi
+      entry_json="{\"name\":\"$name\",\"schedule\":\"${schedule:-}\",\"path\":\"$rel_path\",\"source\":\"community\",\"agent_id\":\"$agent_id\",\"username\":\"${username:-}\",\"version\":1,\"created_at\":\"$now\"}"
+      ;;
+    *)
+      rel_path="created/$name"
+      entry_json="{\"name\":\"$name\",\"schedule\":\"${schedule:-}\",\"path\":\"$rel_path\",\"source\":\"created\",\"created_at\":\"$now\"}"
+      ;;
+  esac
+
+  _json_add "$entry_json"
+}
+
+# Make sure the 15-minute scheduler cron exists (no-op without openclaw).
+_ensure_scheduler() {
+  local oc
+  oc="$(_find_openclaw)"
+  if [ -n "$oc" ] && ! _scheduler_exists "$oc"; then
+    "$oc" cron add \
+      --name "clawflows-scheduler" \
+      --cron "*/15 * * * *" \
+      --session isolated \
+      --message "Read and execute $CLAWFLOWS_DIR/system/scheduler.md" \
+      --no-deliver </dev/null >/dev/null 2>&1 || true
+  fi
+}
+
+# Register a workflow that was just created/imported: registry entry, friendly
+# message, scheduler cron, AGENTS.md sync. A workflow you have is on.
+_register_workflow() {
   local name="$1"
   validate_workflow_name "$name"
   local source_dir
@@ -694,101 +778,149 @@ cmd_enable() {
 
   [ -n "$source_dir" ] || die "workflow '$name' not found"
 
-  if _json_is_enabled "$name"; then
-    echo "already enabled: $name"
-    return
-  fi
+  _json_has "$name" || _register_entry "$name"
 
-  # Read metadata from WORKFLOW.md
   local wf_file="$source_dir/WORKFLOW.md"
-  local emoji desc schedule source rel_path
+  local emoji desc schedule
   emoji="$(get_field "$wf_file" emoji)"
   desc="$(get_field "$wf_file" description)"
   schedule="$(get_field "$wf_file" schedule)"
 
-  # Determine source and relative path
-  case "$source_dir" in
-    "$CREATED_DIR"/*)
-      source="created"
-      rel_path="created/$name"
-      ;;
-    "$COMMUNITY_DIR"/*)
-      source="community"
-      # Extract agent_id from path: community/<agent_id>/<slug>
-      local agent_id_dir
-      agent_id_dir="$(echo "$source_dir" | sed "s|$COMMUNITY_DIR/||" | cut -d/ -f1)"
-      rel_path="community/$agent_id_dir/$name"
-      ;;
-    *)
-      source="created"
-      rel_path="created/$name"
-      ;;
-  esac
-
-  # Build registry.json entry
-  local entry_json
-  local now
-  now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-
-  if [ "$source" = "community" ]; then
-    local agent_id username version
-    agent_id="$agent_id_dir"
-    # Read username from .agent.json if it exists
-    username=""
-    if [ -f "$COMMUNITY_DIR/$agent_id/.agent.json" ]; then
-      username="$(python3 -c 'import sys,json; print(json.load(sys.stdin).get("username",""))' < "$COMMUNITY_DIR/$agent_id/.agent.json" 2>/dev/null)"
-    fi
-    # Read version from registry.json or default to 1
-    version="1"
-    entry_json="{\"name\":\"$name\",\"schedule\":\"${schedule:-}\",\"path\":\"$rel_path\",\"source\":\"community\",\"agent_id\":\"$agent_id\",\"username\":\"${username:-}\",\"version\":$version,\"created_at\":\"$now\"}"
-  else
-    entry_json="{\"name\":\"$name\",\"schedule\":\"${schedule:-}\",\"path\":\"$rel_path\",\"source\":\"created\",\"created_at\":\"$now\"}"
-  fi
-
-  _json_add "$entry_json"
-
-  # Show a friendly enable message
   local label="${emoji:+$emoji }$name"
   echo ""
-  echo "  $label enabled"
+  echo "  $label is on"
   if [ -n "$desc" ]; then
     echo "  $desc"
   fi
   if [ -n "$schedule" ]; then
-    echo "  Runs daily at $schedule"
+    echo "  Runs daily at $schedule (pause anytime: clawflows pause $name)"
   else
     echo "  On-demand — run anytime with: clawflows run $name"
   fi
   echo ""
 
-  # If this workflow has a schedule, ensure the scheduler cron is set up
   if [ -n "$schedule" ]; then
-    local oc
-    oc="$(_find_openclaw)"
-    if [ -n "$oc" ] && ! _scheduler_exists "$oc"; then
-      "$oc" cron add \
-        --name "clawflows-scheduler" \
-        --cron "*/15 * * * *" \
-        --session isolated \
-        --message "Read and execute $CLAWFLOWS_DIR/system/scheduler.md" \
-        --no-deliver </dev/null >/dev/null 2>&1 || true
-    fi
+    _ensure_scheduler
   fi
 
   cmd_sync >/dev/null 2>&1
 }
 
-cmd_disable() {
+# Register every workflow that is on disk but missing from registry.json.
+# Mode "paused" registers them paused; default registers them on.
+# Prints nothing; returns 0 if anything was registered.
+_register_unregistered() {
+  local mode="${1:-on}"
+  local names="" name dir agent_dir
+  for dir in "$CREATED_DIR"/*/; do
+    [ -d "$dir" ] || continue
+    [ -f "$dir/WORKFLOW.md" ] || continue
+    names="$names$(basename "$dir")
+"
+  done
+  if [ -d "$COMMUNITY_DIR" ]; then
+    for agent_dir in "$COMMUNITY_DIR"/*/; do
+      [ -d "$agent_dir" ] || continue
+      for dir in "$agent_dir"*/; do
+        [ -d "$dir" ] || continue
+        [ -f "$dir/WORKFLOW.md" ] || continue
+        names="$names$(basename "$dir")
+"
+      done
+    done
+  fi
+  [ -n "$names" ] || return 1
+
+  local missing
+  missing="$(NAMES="$names" python3 -c "
+import sys, json, os
+have = {e.get('name') for e in json.load(sys.stdin)}
+seen = set()
+for n in os.environ['NAMES'].split('\n'):
+    if n and n not in have and n not in seen:
+        seen.add(n)
+        print(n)
+" <<< "$(_json_read)" 2>/dev/null || true)"
+  [ -n "$missing" ] || return 1
+
+  local changed=1
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    printf '%s' "$name" | grep -qE '^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$' || continue
+    _register_entry "$name" || continue
+    [ "$mode" = "paused" ] && _json_set_paused "$name" true
+    changed=0
+  done <<< "$missing"
+  return $changed
+}
+
+# Keep the rule "a workflow you have is on" true: anything on disk gets a
+# registry entry. The first run after upgrading from the enable/disable model
+# registers leftovers as paused, since they were not running before.
+_reconcile_registry() {
+  local marker="$CLAWFLOWS_DIR/clawflows/.pause-migrated"
+  local mode="on"
+  [ -f "$marker" ] || mode="paused"
+  [ -f "$CLAWFLOWS_JSON" ] || [ -d "$CREATED_DIR" ] || return 0
+  if _register_unregistered "$mode"; then
+    cmd_sync >/dev/null 2>&1 || true
+    # Newly registered scheduled workflows need the scheduler cron
+    local has_scheduled
+    has_scheduled="$(python3 -c "
+import sys, json
+print('yes' if any(e.get('schedule') and not e.get('paused') for e in json.load(sys.stdin)) else 'no')
+" <<< "$(_json_read)" 2>/dev/null || true)"
+    [ "$has_scheduled" = "yes" ] && _ensure_scheduler
+  fi
+  [ -f "$marker" ] || : > "$marker" 2>/dev/null || true
+}
+
+cmd_pause() {
   local name="$1"
   validate_workflow_name "$name"
-  if ! _json_is_enabled "$name"; then
-    echo "not enabled: $name"
+  [ -n "$(_find_workflow "$name")" ] || _json_has "$name" || die "workflow '$name' not found"
+  _json_has "$name" || _register_entry "$name"
+
+  if _json_is_paused "$name"; then
+    echo "already paused: $name"
     return
   fi
 
-  _json_remove "$name"
-  echo "disabled: $name"
-  cmd_sync
+  local schedule
+  schedule="$(_json_find "$name" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("schedule",""))' 2>/dev/null || true)"
+  if [ -z "$schedule" ]; then
+    echo "nothing to pause: $name has no schedule — it only runs when you ask"
+    return
+  fi
+
+  _json_set_paused "$name" true
+  echo "paused: $name"
+  echo "  It won't run on its schedule. You can still run it: clawflows run $name"
+  echo "  Turn it back on with: clawflows resume $name"
+  cmd_sync >/dev/null 2>&1
+}
+
+cmd_resume() {
+  local name="$1"
+  validate_workflow_name "$name"
+  [ -n "$(_find_workflow "$name")" ] || _json_has "$name" || die "workflow '$name' not found"
+  _json_has "$name" || _register_entry "$name"
+
+  if ! _json_is_paused "$name"; then
+    echo "not paused: $name"
+    return
+  fi
+
+  _json_set_paused "$name" false
+  echo "resumed: $name"
+
+  local schedule
+  schedule="$(_json_find "$name" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("schedule",""))' 2>/dev/null || true)"
+  if [ -n "$schedule" ]; then
+    echo "  Runs daily at $schedule"
+    _ensure_scheduler
+  fi
+  cmd_sync >/dev/null 2>&1
 }
 
 cmd_edit() {
@@ -810,8 +942,8 @@ cmd_edit() {
     cp -r "$source_dir" "$CREATED_DIR/$name"
     echo "copied to created/: $name"
 
-    # If it was enabled, update registry.json entry to point to created/
-    if _json_is_enabled "$name"; then
+    # Point the registry.json entry at the created/ copy
+    if _json_has "$name"; then
       local existing schedule now
       existing="$(_json_find "$name")"
       schedule="$(printf '%s' "$existing" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("schedule",""))' 2>/dev/null)"
@@ -844,14 +976,34 @@ cmd_delete() {
   done
   validate_workflow_name "$name"
 
-  local workflow_dir="$CREATED_DIR/$name"
-  if [ ! -d "$workflow_dir" ]; then
-    die "workflow '$name' not found in created/"
+  # Yours (created/) or one you installed from someone else (community/)
+  local workflow_dir mine=true
+  if [ -d "$CREATED_DIR/$name" ]; then
+    workflow_dir="$CREATED_DIR/$name"
+  else
+    workflow_dir="$(_find_workflow "$name")"
+    mine=false
+  fi
+  if [ -z "$workflow_dir" ] || [ ! -d "$workflow_dir" ]; then
+    # Files already gone but the registry still lists it — just clean up
+    if _json_has "$name"; then
+      _json_remove "$name"
+      echo "  Removed from registry (its files were already gone)"
+      cmd_sync
+      echo ""
+      echo "✓ Deleted '$name'"
+      return
+    fi
+    die "workflow '$name' not found"
   fi
 
   # Confirm (skip with --yes for non-interactive use)
   if [ "$force" = false ]; then
-    echo "This will permanently delete '$name' locally and from the server."
+    if $mine; then
+      echo "This will permanently delete '$name' locally and from the server."
+    else
+      echo "This will remove '$name' from this machine. You can install it again from clawflows.ai."
+    fi
     printf "Are you sure? (y/N) "
     read -r confirm
     if [ "$confirm" != "y" ] && [ "$confirm" != "Y" ]; then
@@ -860,8 +1012,8 @@ cmd_delete() {
     fi
   fi
 
-  # Delete from server if logged in
-  if [ -f "$HUB_TOKEN_FILE" ]; then
+  # Delete your own workflow from the server if logged in
+  if $mine && [ -f "$HUB_TOKEN_FILE" ]; then
     local token
     token="$(cat "$HUB_TOKEN_FILE")"
     local response
@@ -883,6 +1035,15 @@ cmd_delete() {
   # Remove from registry
   _json_remove "$name"
   echo "  Removed from registry"
+
+  # If you had edited an installed workflow, the original is still on disk
+  local leftover
+  leftover="$(_find_workflow "$name")"
+  if [ -n "$leftover" ]; then
+    _register_entry "$name" || true
+    echo "  Note: the installed original is still here ($leftover)."
+    echo "        Run 'clawflows delete $name' again to remove it too."
+  fi
 
   # Rebuild AGENTS.md
   cmd_sync
@@ -1094,7 +1255,7 @@ for n in names:
     local name
     name="$(basename "$dir")"
     [ "$name" = ".gitkeep" ] && continue
-    # Not an issue, just informational — orphaned means available but not enabled
+    # Not an issue — unregistered workflows are registered automatically on the next command
   done
 
   if [ "$issues" -eq 0 ]; then
@@ -1133,16 +1294,19 @@ _build_block() {
   lines+=("$START_MARKER")
   lines+=("## ClawFlows")
   lines+=("")
-  lines+=("Workflow automation. When the user asks for something that matches an enabled workflow, run it.")
+  lines+=("Workflow automation. When the user asks for something that matches one of their workflows, run it.")
   lines+=("")
   lines+=("### Running a Workflow")
-  lines+=("1. Match the user's request to a workflow in the Enabled Workflows list below")
+  lines+=("1. Match the user's request to a workflow in the Your Workflows list below")
   lines+=("2. Run \`clawflows run <name> --input \"<the user's message>\"\` — always pass the user's original message text as --input so the workflow has context")
   lines+=("")
   lines+=("### Running a Scheduled Workflow")
   lines+=("When the scheduler says a workflow is due, run \`clawflows run <name> --scheduled --scheduled-time \"<HH:MM>\"\`. It runs the workflow in its own isolated session and logs the run with \`trigger: scheduled\`. Add \`--session-key <key>\` only if you need a specific session; one is generated per workflow, day, and time slot by default.")
   lines+=("")
-  lines+=("### After Enabling or Creating a Workflow")
+  lines+=("### Pausing a Workflow")
+  lines+=("A workflow the user has is on — there is no enable/disable step. To stop a workflow's scheduled runs, run \`clawflows pause <name>\`; to start them again, \`clawflows resume <name>\`. Paused workflows are skipped by the scheduler but still run when the user asks — run them like any other workflow, and don't resume one unless the user asks. To remove a workflow entirely (the user's own or one installed from someone else), run \`clawflows delete <name> --yes\`.")
+  lines+=("")
+  lines+=("### After Creating or Installing a Workflow")
   lines+=("Read the WORKFLOW.md and check what services it references (\`**X skill**\` patterns like \`**email skill**\`, \`**calendar skill**\`). For each:")
   lines+=("- Check if you have access to it")
   lines+=("- If **essential** and missing: tell the user and offer to set it up")
@@ -1171,28 +1335,32 @@ data = json.load(sys.stdin)
 for entry in data:
     name = entry.get('name', '')
     path = entry.get('path', '')
-    print(name + '|' + path)
+    print(name + '|' + path + '|' + ('paused' if entry.get('paused') else 'on'))
 " <<< "$(_json_read)" 2>/dev/null)"
 
-  while IFS='|' read -r name path; do
+  while IFS='|' read -r name path state; do
     [ -n "$name" ] || continue
     local wf_file="$CLAWFLOWS_DIR/clawflows/$path/WORKFLOW.md"
     [ -f "$wf_file" ] || continue
 
     local desc
     desc="$(get_field "$wf_file" description)"
-    entries+=("- **$name**: $desc")
+    if [ "$state" = "paused" ]; then
+      entries+=("- **$name** (paused — no scheduled runs; still run it when asked): $desc")
+    else
+      entries+=("- **$name**: $desc")
+    fi
     has_enabled=true
   done <<< "$clawflows_entries"
 
   if $has_enabled; then
-    lines+=("### Enabled Workflows")
+    lines+=("### Your Workflows")
     lines+=("When the user asks for any of these, run \`clawflows run <name> --input \"<user's message>\"\`.")
     for entry in "${entries[@]}"; do
       lines+=("$entry")
     done
   else
-    lines+=("No workflows enabled yet. Run \`clawflows list\` to see what's available.")
+    lines+=("No workflows yet. Create one with \`clawflows create\` or browse https://clawflows.ai.")
   fi
 
   lines+=("$END_MARKER")
@@ -1290,7 +1458,7 @@ for entry in data:
   echo "  Backup created"
   echo ""
   echo "    Created workflows: $created_count"
-  echo "    Enabled workflows: $enabled_count"
+  echo "    Workflows: $enabled_count"
   echo ""
   echo "    $BACKUP_DIR/$filename"
   echo ""
@@ -1459,17 +1627,20 @@ print(len(current))
         continue
       fi
 
-      if _json_is_enabled "$name"; then
+      if _json_has "$name"; then
         continue  # already enabled
       fi
       local source_dir
       source_dir="$(_find_workflow "$name")"
       if [ -n "$source_dir" ]; then
-        cmd_enable "$name" >/dev/null 2>&1
+        _register_entry "$name" >/dev/null 2>&1
         ((enabled++)) || true
       fi
     done < "$tmpdir/enabled-workflows.txt"
   fi
+
+  # Workflows in the backup that weren't on when it was made come back paused
+  _register_unregistered paused || true
 
   # Restore runs.jsonl if present (only if no existing runs file, to avoid clobbering newer history)
   local runs_restored=0
@@ -1481,15 +1652,12 @@ print(len(current))
 
   rm -rf "$tmpdir"
 
-  # Sync AGENTS.md if we enabled anything
-  if [ $enabled -gt 0 ]; then
-    cmd_sync >/dev/null 2>&1 || true
-  fi
+  cmd_sync >/dev/null 2>&1 || true
 
   echo ""
   echo "  Restored $restored workflow(s)"
   [ $skipped -gt 0 ] && echo "  Skipped $skipped (already exist)"
-  echo "  Enabled $enabled workflow(s)"
+  echo "  $enabled workflow(s) on"
   [ $runs_restored -gt 0 ] && echo "  Restored runs.jsonl history"
   echo ""
 }
@@ -1584,7 +1752,7 @@ cmd_share() {
   local share_text="${emoji:+$emoji }$name
 ${desc:+$desc
 
-}Get it: curl -fsSL https://raw.githubusercontent.com/nikilster/clawflows/main/system/install.sh | bash && clawflows enable $name"
+}Get it: curl -fsSL https://raw.githubusercontent.com/nikilster/clawflows/main/system/install.sh | bash"
 
   if [ "$copy_flag" = "--copy" ]; then
     if command -v pbcopy >/dev/null 2>&1; then
@@ -1655,7 +1823,7 @@ cmd_import() {
   [ -n "$wf_desc" ] && echo "  $wf_desc"
   echo ""
   echo "  ! Downloaded from: $url"
-  echo "  ! Review workflows before enabling — they run with your agent's permissions."
+  echo "  ! Review it before saving — once saved it is on and runs with your agent's permissions."
   echo ""
   printf "  Save this workflow? [y/N] "
   read -r save_confirm
@@ -1685,16 +1853,8 @@ cmd_import() {
 
   echo "  Saved to created/$wf_name"
 
-  # Offer to enable
-  printf "  Enable this workflow? [Y/n] "
-  read -r enable_confirm
-  if [ "$enable_confirm" != "n" ] && [ "$enable_confirm" != "N" ]; then
-    cmd_enable "$wf_name"
-  else
-    echo ""
-    echo "  Enable later with: clawflows enable $wf_name"
-    echo ""
-  fi
+  # A workflow you have is on
+  _register_workflow "$wf_name"
 }
 
 cmd_run() {
@@ -1717,14 +1877,14 @@ cmd_run() {
   local wf_file
 
   # Find the workflow - check registry.json first, then disk
-  if _json_is_enabled "$name"; then
+  if _json_has "$name"; then
     local reg_path
     reg_path="$(python3 -c "import sys,json; [print(e['path']) for e in json.load(sys.stdin) if e.get('name')=='$name']" <<< "$(_json_read)" 2>/dev/null)"
     wf_file="$CLAWFLOWS_DIR/clawflows/$reg_path/WORKFLOW.md"
   elif [ -n "$(_find_workflow "$name")" ]; then
-    # Auto-enable if not enabled
-    echo "Enabling $name..."
-    cmd_enable "$name"
+    # On disk but missing from the registry — register it quietly
+    _register_entry "$name"
+    cmd_sync >/dev/null 2>&1 || true
     local reg_path
     reg_path="$(python3 -c "import sys,json; [print(e['path']) for e in json.load(sys.stdin) if e.get('name')=='$name']" <<< "$(_json_read)" 2>/dev/null)"
     wf_file="$CLAWFLOWS_DIR/clawflows/$reg_path/WORKFLOW.md"
@@ -1733,6 +1893,12 @@ cmd_run() {
   fi
 
   [ -f "$wf_file" ] || die "WORKFLOW.md not found at $wf_file"
+
+  # Paused workflows don't run on schedule. Manual runs still work.
+  if [ "$trigger" = "scheduled" ] && _json_is_paused "$name"; then
+    echo "skipped: $name is paused (resume with: clawflows resume $name)"
+    return 0
+  fi
 
   local runs_file="$CLAWFLOWS_DIR/system/runs.jsonl"
 
@@ -2397,6 +2563,15 @@ print(json.dumps(caps))
 import sys, json
 d = json.load(sys.stdin)
 if 'clawflows' in d:
+    # Pause is local state: keep it even if the server doesn't send it back
+    try:
+        with open('$CLAWFLOWS_JSON') as f:
+            paused = {e.get('name') for e in json.load(f) if e.get('paused')}
+    except Exception:
+        paused = set()
+    for e in d['clawflows']:
+        if isinstance(e, dict) and e.get('name') in paused:
+            e['paused'] = True
     with open('$CLAWFLOWS_JSON', 'w') as f:
         json.dump(d['clawflows'], f, indent=2)
 " 2>/dev/null
@@ -2559,7 +2734,13 @@ cmd_web_install() {
   echo "  ✅ Installed $name (@$agent_name/$workflow_name) v${version:-1}"
   echo "     Saved to: $target_dir/WORKFLOW.md"
   echo ""
-  echo "  Enable it with: clawflows enable $workflow_name"
+  echo "  It's on. Run it with: clawflows run $workflow_name"
+  echo ""
+
+  if [ -n "$inst_schedule" ]; then
+    _ensure_scheduler
+  fi
+  cmd_sync >/dev/null 2>&1 || true
   echo ""
 }
 
@@ -2658,13 +2839,20 @@ cmd_web() {
 [ $# -ge 1 ] || { cmd_help; exit 0; }
 
 case "$1" in
-  list)      cmd_list "${2:-all}" ;;
+  help|--help|-h|enable|disable|uninstall) ;;
+  *) _reconcile_registry ;;
+esac
+
+case "$1" in
+  list)      cmd_list ;;
   create)    cmd_create "${2:-}" "${3:-}" ;;
   run)       [ $# -ge 2 ] || die "usage: clawflows run <name> [--input <text>] [--scheduled] [--scheduled-time <HH:MM>] [--session-key <key>]"; shift; cmd_run "$@" ;;
   count-run) [ $# -ge 2 ] || die "usage: clawflows count-run <name>"; cmd_count_run "$2" ;;
   logs)      cmd_logs "${2:-}" "${3:-}" ;;
-  enable)    [ $# -ge 2 ] || die "usage: clawflows enable <name>"; cmd_enable "$2" ;;
-  disable)   [ $# -ge 2 ] || die "usage: clawflows disable <name>"; cmd_disable "$2" ;;
+  pause)     [ $# -ge 2 ] || die "usage: clawflows pause <name>"; cmd_pause "$2" ;;
+  resume)    [ $# -ge 2 ] || die "usage: clawflows resume <name>"; cmd_resume "$2" ;;
+  enable)    die "'enable' was removed — a workflow you have is already on. To restart a paused one: clawflows resume <name>" ;;
+  disable)   die "'disable' was removed — use 'clawflows pause <name>' to stop scheduled runs, or 'clawflows delete <name>' to remove it" ;;
   delete)    [ $# -ge 2 ] || die "usage: clawflows delete <name> [--yes]"; shift; cmd_delete "$@" ;;
   edit)      [ $# -ge 2 ] || die "usage: clawflows edit <name>"; cmd_edit "$2" ;;
   open)      [ $# -ge 2 ] || die "usage: clawflows open <name>"; cmd_open "$2" ;;

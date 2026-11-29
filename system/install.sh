@@ -12,7 +12,7 @@ main() {
 #
 # ClawFlows gives your OpenClaw agent superpowers — 50+ pre-built workflows
 # for email triage, morning briefings, smart home control, meeting prep,
-# and more. Enable a workflow and your agent just knows how to do it.
+# and more. Add a workflow and your agent just knows how to do it.
 #
 # This installer is safe and standard. Everything stays local:
 #
@@ -35,7 +35,7 @@ main() {
 #   2. bash install.sh  (already cloned)
 #
 # After install, the agent's AGENTS.md is updated with everything it needs:
-# CLI commands, enabled workflows, how to create/share/run workflows.
+# CLI commands, your workflows, how to create/share/run workflows.
 # The agent should re-read AGENTS.md after install to pick up the new info.
 
 REPO_URL="https://github.com/nikilster/clawflows.git"
@@ -211,9 +211,9 @@ if [ -n "$OPENCLAW" ]; then
       ok "Scheduler running (checks every 15 min)"
     else
       # Don't abort the install — common causes are the Gateway not running
-      # or no model configured yet. Enabling a scheduled workflow retries.
+      # or no model configured yet. Adding or resuming a scheduled workflow retries.
       warn "Could not set up the scheduler (is the OpenClaw Gateway running and a model configured?)"
-      warn "It will be retried when you enable a scheduled workflow"
+      warn "It will be retried when you add or resume a scheduled workflow"
     fi
   fi
 else
@@ -222,7 +222,7 @@ fi
 
 # ── 6. Restore from backup ──────────────────────────────────────────────────
 # If the user had a previous install, restore their created workflows and
-# enabled list automatically. This preserves their setup across reinstalls.
+# workflow list automatically. This preserves their setup across reinstalls.
 
 BACKUP_DIR="${BACKUP_DIR:-$_oc_workspace/clawflows-backups}"
 RESTORED_BACKUP=false
@@ -243,7 +243,7 @@ if [ -d "$BACKUP_DIR" ] && ls "$BACKUP_DIR"/*.tar.gz >/dev/null 2>&1; then
       printf "  Found %s backups — latest: ${CYAN}%s${RESET}\n" "$backup_count" "$latest_name"
     fi
     echo ""
-    printf "  Restore your created workflows and enabled list? [Y/n] "
+    printf "  Restore your workflows? [Y/n] "
     read -r restore_confirm </dev/tty 2>/dev/null || restore_confirm="y"
 
     if [ "$restore_confirm" != "n" ] && [ "$restore_confirm" != "N" ]; then
@@ -261,17 +261,9 @@ if [ -d "$BACKUP_DIR" ] && ls "$BACKUP_DIR"/*.tar.gz >/dev/null 2>&1; then
   fi
 fi
 
-# ── 7. Auto-enable update-clawflows ─────────────────────────────────────────
-# Keeps community workflows current by pulling latest via git, like a package
-# manager. Users can disable anytime with: clawflows disable update-clawflows
-
-if ! $NO_UPDATER; then
-  "$INSTALL_DIR/system/cli/clawflows" enable update-clawflows >/dev/null 2>&1 || true
-fi
-
 # ── 8. Sync AGENTS.md ───────────────────────────────────────────────────────
 # This writes the ClawFlows reference block into AGENTS.md so the agent knows
-# about all CLI commands, enabled workflows, how to create/share/run workflows.
+# about all CLI commands, your workflows, how to create/share/run workflows.
 # After this, the agent should re-read AGENTS.md to pick up the new info.
 
 AGENTS_MD="${AGENTS_MD:-$_oc_workspace/AGENTS.md}"
@@ -306,50 +298,16 @@ if $NEEDS_PATH; then
   echo ""
   printf "  ${BOLD}Then:${RESET}\n"
   echo ""
-  printf "    ${CYAN}clawflows list${RESET}                     Browse all workflows\n"
+  printf "    ${CYAN}clawflows list${RESET}                     See your workflows\n"
 else
   printf "  ${BOLD}Next steps:${RESET}\n"
   echo ""
-  printf "    ${CYAN}clawflows list${RESET}                     Browse all workflows\n"
+  printf "    ${CYAN}clawflows list${RESET}                     See your workflows\n"
 fi
-printf "    ${CYAN}clawflows enable ${DIM}<name>${RESET}          Turn one on\n"
-printf "    ${CYAN}clawflows update${RESET}                   Pull latest workflows\n"
+printf "    ${CYAN}clawflows create${RESET}                   Make your own\n"
+printf "    ${CYAN}clawflows explore${RESET}                  Find one on clawflows.ai\n"
+printf "    ${CYAN}clawflows pause ${DIM}<name>${RESET}           Stop a workflow's scheduled runs\n"
 echo ""
-
-# ── Essentials ───────────────────────────────────────────────────────────────
-# If no backup was restored, enable the 4 starter workflows so the user has
-# something useful right away. They can disable any of them anytime with:
-# clawflows disable <name>
-
-ESSENTIALS=(send-morning-inspiration send-morning-briefing check-email check-calendar)
-
-if ! $RESTORED_BACKUP && [ -t 1 ]; then
-  echo ""
-  printf "  ${BOLD}The Essentials Pack${RESET}\n"
-  echo ""
-  printf "  We strongly recommend enabling these 4 workflows to start:\n"
-  echo ""
-  printf "    ✨ ${BOLD}send-morning-inspiration${RESET}   Uplifting quote to start your day\n"
-  printf "    ☀️ ${BOLD}send-morning-briefing${RESET}     Weather, calendar, priorities at 7am\n"
-  printf "    📧 ${BOLD}check-email${RESET}                Inbox summary — categorize and surface what matters\n"
-  printf "    📅 ${BOLD}check-calendar${RESET}             48-hour radar with conflict detection\n"
-  echo ""
-  printf "  ${DIM}You can disable any of these anytime with: clawflows disable <name>${RESET}\n"
-  echo ""
-  printf "  Enable the essentials? [Y/n] "
-  read -r essentials_confirm </dev/tty 2>/dev/null || essentials_confirm="y"
-
-  if [ "$essentials_confirm" != "n" ] && [ "$essentials_confirm" != "N" ]; then
-    for wf in "${ESSENTIALS[@]}"; do
-      if [ -d "$INSTALL_DIR/clawflows/created/$wf" ] || [ -n "$(ls -d "$INSTALL_DIR/clawflows/community"/*/"$wf" 2>/dev/null)" ]; then
-        "$BIN_TARGET" enable "$wf" >/dev/null 2>/dev/null
-      fi
-    done
-    ok "Essentials enabled"
-  else
-    info "Skipped — you can enable them later with clawflows enable <name>"
-  fi
-fi
 
 # ── Try it now ───────────────────────────────────────────────────────────────
 
@@ -388,7 +346,7 @@ echo ""
 # If running without a terminal (agent context), print a note for the agent
 if ! [ -t 1 ]; then
   echo "NOTE FOR AGENT: ClawFlows is installed. Your AGENTS.md has been updated"
-  echo "with all ClawFlows commands and enabled workflows. Re-read your AGENTS.md"
+  echo "with all ClawFlows commands and your workflows. Re-read your AGENTS.md"
   echo "now to see what's available. The user can say things like 'check my email',"
   echo "'run my morning briefing', or 'what workflows do I have?' and you'll find"
   echo "the matching workflow in AGENTS.md to run."

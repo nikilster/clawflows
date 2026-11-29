@@ -27,25 +27,23 @@ teardown() {
     assert_output --partial "Run test-workflow"
 }
 
-@test "run: auto-enables community workflow if not enabled" {
+@test "run: registers an unregistered community workflow" {
     create_community_workflow "test-workflow" "🧪" "Test workflow"
-    # Don't enable it
+    # On disk only, not in the registry
 
     run_clawflows run test-workflow
 
     assert_success
-    assert_output --partial "Enabling test-workflow"
     assert_workflow_enabled "test-workflow"
 }
 
-@test "run: auto-enables custom workflow if not enabled" {
+@test "run: registers an unregistered custom workflow" {
     create_custom_workflow "my-custom" "🏠" "My custom workflow"
-    # Don't enable it
+    # On disk only, not in the registry
 
     run_clawflows run my-custom
 
     assert_success
-    assert_output --partial "Enabling my-custom"
     assert_workflow_enabled "my-custom"
 }
 

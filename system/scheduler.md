@@ -6,14 +6,17 @@ Run every 15 minutes. Check which workflows are due and run them.
 
 Note the current time and date.
 
-## 2. Read Enabled Workflows
+## 2. Read Your Workflows
 
-Read `clawflows/clawflows/registry.json` — it's a JSON array of enabled workflow entries. Each entry has:
+Read `clawflows/clawflows/registry.json` — it's a JSON array with one entry per workflow. Each entry has:
 - `name`
 - `schedule` (empty string for on-demand)
+- `paused` (only present, and `true`, when the workflow is paused)
 - `path` (relative to `clawflows/clawflows/`)
 
-Skip entries where `schedule` is empty — they're on-demand only. The `schedule` field in `registry.json` is the source of truth (not the WORKFLOW.md frontmatter).
+Skip entries where `schedule` is empty — they're on-demand only.
+
+**Skip entries where `paused` is `true`.** A paused workflow never runs on schedule. Do not run it, do not resume it, and do not log a blocked run for it. The `schedule` field in `registry.json` is the source of truth (not the WORKFLOW.md frontmatter).
 
 ## 3. Parse Schedules
 
@@ -80,6 +83,6 @@ If nothing was due, reply with exactly `NO_REPLY` as your entire final answer (O
 ## Notes
 
 - This runs every 15 minutes via cron
-- Enabled workflows are listed in `clawflows/clawflows/registry.json`
-- Only run workflows with a non-empty `schedule` field
+- Your workflows are listed in `clawflows/clawflows/registry.json`
+- Only run workflows with a non-empty `schedule` field that are not `paused`
 - Respect the run history — don't double-run

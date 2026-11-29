@@ -40,6 +40,11 @@ setup_test_environment() {
     # Initialize empty registry.json
     echo '[]' > "$CLAWFLOWS_JSON"
 
+    # Mark the one-time enable/disable -> pause migration as already done, so
+    # workflows a test drops on disk are registered as on (not paused).
+    # Migration tests remove this marker.
+    : > "${CLAWFLOWS_DIR}/clawflows/.pause-migrated"
+
     # Create a modified CLI that uses our test paths
     create_test_cli
 
@@ -202,7 +207,8 @@ create_custom_workflow() {
     create_workflow "created" "$@"
 }
 
-# enable_workflow adds an entry to registry.json
+# enable_workflow adds an entry to registry.json (registers the workflow; a
+# registered workflow is on — the name is kept from the old enable/disable model)
 enable_workflow() {
     local name="$1"
     local source_dir=""
@@ -371,6 +377,43 @@ for e in data:
         break
 " 2>/dev/null)"
     [[ "$result" != "found" ]] || fail "Expected workflow '$name' to NOT be enabled in registry.json"
+}
+
+# _registry_paused prints "yes" if the workflow's registry entry is paused
+_registry_paused() {
+    python3 -c "
+import json
+with open('${CLAWFLOWS_JSON}', 'r') as f:
+    data = json.load(f)
+for e in data:
+    if e.get('name') == '$1' and e.get('paused') is True:
+        print('yes')
+        break
+" 2>/dev/null
+}
+
+# assert_workflow_paused checks that a workflow is in registry.json and paused
+assert_workflow_paused() {
+    [[ "$(_registry_paused "$1")" == "yes" ]] || fail "Expected workflow '$1' to be paused in registry.json"
+}
+
+# assert_workflow_not_paused checks that a workflow is not paused
+assert_workflow_not_paused() {
+    [[ "$(_registry_paused "$1")" != "yes" ]] || fail "Expected workflow '$1' to NOT be paused in registry.json"
+}
+
+# pause_workflow sets paused: true on a registry entry directly
+pause_workflow() {
+    python3 -c "
+import json
+with open('${CLAWFLOWS_JSON}', 'r') as f:
+    data = json.load(f)
+for e in data:
+    if e.get('name') == '$1':
+        e['paused'] = True
+with open('${CLAWFLOWS_JSON}', 'w') as f:
+    json.dump(data, f, indent=2)
+" 2>/dev/null
 }
 
 # assert_is_directory checks that a path is a real directory (not symlink)

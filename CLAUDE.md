@@ -1,6 +1,6 @@
 # ClawFlows
 
-Bash CLI for OpenClaw workflow automation. Users enable pre-built or custom workflows that their AI agent can run on-demand or on a schedule.
+Bash CLI for OpenClaw workflow automation. Users create or install workflows that their AI agent can run on-demand or on a schedule.
 
 ## Directory Structure
 
@@ -15,22 +15,26 @@ clawflows/
 ├── clawflows/
 │   ├── created/               # User-created clawflows (gitignored)
 │   ├── community/             # From clawflows.ai (namespaced: {agent_id}/{slug}/)
-│   └── registry.json          # Registry of enabled workflows (gitignored)
+│   └── registry.json          # Registry of your workflows (gitignored)
 └── docs/
     └── creating-workflows.md  # Workflow creation guide
 ```
 
 ## Key Architecture Decisions
 
-### Registry-Based Activation
-- `enable` adds an entry to `clawflows/registry.json` with the workflow's name, path, source, and schedule
-- `disable` removes the entry from the registry (never deletes files)
+### Two States: Have It, and Paused
+- A workflow you have is on. `create`, `install`, and `import` add an entry to `clawflows/registry.json` (name, path, source, schedule) via `_register_workflow` / `_register_entry`
+- There is no enable/disable. `_reconcile_registry` runs before every command and registers anything on disk that is missing from the registry
+- `pause` sets `paused: true` on the entry; `resume` clears it. Pause only stops scheduled runs — `clawflows run` and the agent still run a paused workflow when asked
+- `delete` removes a workflow (created or community): files and registry entry
+- `clawflows/.pause-migrated` marks the one-time upgrade from the old model, where unregistered workflows were registered as paused
 - Created clawflows override community by name
 
 ### What's Gitignored
 - `clawflows/created/*` — user's created clawflows
 - `clawflows/community/*` — clawflows installed from clawflows.ai
-- `clawflows/registry.json` — registry of enabled workflows
+- `clawflows/registry.json` — registry of your workflows
+- `clawflows/.pause-migrated` — one-time migration marker
 - `system/runs/` — execution history
 
 ### AGENTS.md Sync (Critical!)
@@ -40,7 +44,7 @@ CLI maintains a block in `~/.openclaw/workspace/AGENTS.md` between markers:
 ...auto-generated workflow list...
 <!-- clawflows:end -->
 ```
-Called automatically on enable/disable/create/update. Manual refresh: `clawflows sync-agent`.
+Called automatically on create/install/pause/resume/delete/update. Manual refresh: `clawflows sync-agent`.
 
 **The agent only knows what's in AGENTS.md.** Whenever you change the system:
 - New CLI command → Add to `_build_block()` CLI Commands section
@@ -61,7 +65,7 @@ Every change—no matter how small—requires all three:
 
 ### Function Naming
 ```bash
-cmd_enable()        # CLI command handlers (public)
+cmd_pause()         # CLI command handlers (public)
 cmd_backup()
 _find_workflow()    # Helper functions (private, underscore prefix)
 _build_block()
@@ -122,7 +126,8 @@ CLAWFLOWS_DIR="$(cd "$(dirname "$SELF")/../.." && pwd)"
 ### Never Do
 - Use bash 4+ features (associative arrays, `${var,,}` lowercasing)
 - Modify `registry.json` directly — always use `_json_add`/`_json_remove` helpers
-- Skip `cmd_sync` (agent-sync) after enable/disable/create
+- Skip `cmd_sync` (agent-sync) after create/pause/resume/delete
+- Bring back enable/disable or an "available" state — a workflow you have is on
 
 ## Workflow Format
 
@@ -211,7 +216,7 @@ The `clawflows web <cmd>` prefix still works as an alias.
 ### Local state
 
 - `~/.clawflows/token` — sync auth token (plain text, chmod 600)
-- `clawflows/registry.json` — registry of enabled workflows (includes community workflow versions, agent_id, username)
+- `clawflows/registry.json` — registry of your workflows (includes community workflow versions, agent_id, username)
 
 ### API routes the CLI talks to
 

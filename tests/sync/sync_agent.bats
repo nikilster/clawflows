@@ -119,14 +119,14 @@ json.dump(data, open('${REGISTRY_FILE}', 'w'), indent=2)
     refute_output --partial "broken-workflow"
 }
 
-@test "sync-agent: no workflows enabled shows message" {
+@test "sync-agent: no workflows shows message" {
     touch "$AGENTS_MD"
 
     run_clawflows sync-agent
 
     assert_success
     run cat "$AGENTS_MD"
-    assert_output --partial "No workflows enabled"
+    assert_output --partial "No workflows yet"
 }
 
 # ============================================================================

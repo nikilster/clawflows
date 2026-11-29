@@ -309,17 +309,20 @@ Or use the CLI to manage workflows directly:
 # See what's available
 clawflows list
 
-# Enable a workflow
-clawflows enable send-morning-briefing
+# Pause a workflow's scheduled runs (you can still run it yourself)
+clawflows pause send-morning-briefing
 
-# Disable one you don't need
-clawflows disable check-x
+# Start them again
+clawflows resume send-morning-briefing
+
+# Remove one you don't need
+clawflows delete check-x
 
 # Get the latest workflows
 clawflows update
 ```
 
-When you enable a workflow, your agent automatically knows about it — no restart needed.
+When you create or install a workflow it's on right away, and your agent automatically knows about it — no restart needed.
 
 <br>
 
@@ -359,20 +362,18 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
 
 | Command | What it does |
 |---------|-------------|
-| `clawflows list` | See all workflows and what's enabled |
-| `clawflows list enabled` | Show only enabled workflows |
-| `clawflows list available` | Show only available workflows |
+| `clawflows list` | See your workflows (paused ones are marked) |
 | `clawflows create` | Create a new workflow (interactive) |
 | `clawflows create --from-json` | Create from JSON (for agents) |
 | `clawflows run <name>` | Run a workflow now |
 | `clawflows logs [name] [date]` | Show recent run logs |
-| `clawflows enable <name>` | Turn on a workflow |
-| `clawflows disable <name>` | Turn off a workflow |
+| `clawflows pause <name>` | Stop a workflow's scheduled runs (you can still run it) |
+| `clawflows resume <name>` | Start its scheduled runs again |
 | `clawflows edit <name>` | Copy an installed workflow to created/ for editing |
 | `clawflows open <name>` | Open a workflow in your editor |
 | `clawflows validate <name>` | Check a workflow has required fields |
 | `clawflows share <name>` | Show shareable text for a workflow |
-| `clawflows backup` | Back up created workflows and enabled list |
+| `clawflows backup` | Back up created workflows and the registry |
 | `clawflows restore` | Restore from a backup |
 | `clawflows update` | Pull the latest workflows from GitHub |
 | `clawflows sync-agent` | Refresh your agent's workflow list in AGENTS.md |

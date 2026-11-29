@@ -133,7 +133,7 @@ teardown() {
 
     assert_success
     assert_output --partial "Created workflows: 2"
-    assert_output --partial "Enabled workflows: 2"
+    assert_output --partial "Workflows: 3"
 }
 
 @test "backup: timestamp format in filename" {

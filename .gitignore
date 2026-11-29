@@ -6,3 +6,4 @@ clawflows/registry.json
 system/runs/
 system/runs.jsonl
 .vercel
+clawflows/.pause-migrated

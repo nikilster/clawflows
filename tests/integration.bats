@@ -15,39 +15,36 @@ teardown() {
 # Full Lifecycle Tests
 # ============================================================================
 
-@test "lifecycle: create -> enable -> run -> disable" {
+@test "lifecycle: create -> run -> pause -> resume -> delete" {
     mock_openclaw "missing"
 
     # Create a workflow via JSON
     local json='{"name": "lifecycle-test", "summary": "Lifecycle test", "description": "Test the full lifecycle"}'
     run_clawflows create --from-json "$json"
     assert_success
-    assert_output --partial "lifecycle-test enabled"
+    assert_output --partial "lifecycle-test is on"
 
-    # Verify it's enabled
-    run_clawflows list enabled
+    # It's in the list, not paused
+    run_clawflows list
     assert_success
     assert_output --partial "lifecycle-test"
+    refute_output --partial "paused"
 
     # Run it (fallback mode)
     run_clawflows run lifecycle-test
     assert_success
     assert_output --partial "Workflow ready"
 
-    # Disable it
-    run_clawflows disable lifecycle-test
+    # Delete it
+    run_clawflows delete lifecycle-test --yes
     assert_success
-    assert_output --partial "disabled: lifecycle-test"
 
-    # Verify it's no longer enabled
-    run_clawflows list enabled
+    # It's gone from the list, the registry, and disk
+    run_clawflows list
     assert_success
     refute_output --partial "lifecycle-test"
-
-    # But it should still be available
-    run_clawflows list available
-    assert_success
-    assert_output --partial "lifecycle-test"
+    assert_workflow_not_enabled "lifecycle-test"
+    assert [ ! -d "${CREATED_DIR}/lifecycle-test" ]
 }
 
 @test "lifecycle: custom overrides community by name" {
@@ -84,8 +81,8 @@ teardown() {
     assert [ -f "${BACKUP_DIR}/pre-delete-backup.tar.gz" ]
 
     # Delete the custom workflow
-    rm -rf "${CREATED_DIR}/precious-workflow"
-    run_clawflows disable precious-workflow
+    run_clawflows delete precious-workflow --yes
+    assert_success
 
     # Verify it's gone
     run_clawflows list
@@ -100,22 +97,14 @@ teardown() {
     assert [ -d "${CREATED_DIR}/precious-workflow" ]
 }
 
-@test "lifecycle: multiple workflows enabled" {
+@test "lifecycle: multiple workflows are all on" {
     # Create community workflows
     create_community_workflow "workflow-1" "1️⃣" "First workflow"
     create_community_workflow "workflow-2" "2️⃣" "Second workflow"
     create_custom_workflow "workflow-3" "3️⃣" "Third workflow"
 
-    # Enable all
-    run_clawflows enable workflow-1
-    assert_success
-    run_clawflows enable workflow-2
-    assert_success
-    run_clawflows enable workflow-3
-    assert_success
-
-    # Verify all enabled
-    run_clawflows list enabled
+    # No enable step — having them is enough
+    run_clawflows list
     assert_success
     assert_output --partial "workflow-1"
     assert_output --partial "workflow-2"
@@ -135,19 +124,18 @@ teardown() {
 # Error Recovery Tests
 # ============================================================================
 
-@test "recovery: enable after disable" {
-    create_community_workflow "toggle-workflow" "🔄" "Toggle test"
+@test "recovery: resume after pause" {
+    create_community_workflow "toggle-workflow" "🔄" "Toggle test" "9am"
 
-    run_clawflows enable toggle-workflow
+    run_clawflows pause toggle-workflow
     assert_success
+    assert_workflow_paused "toggle-workflow"
 
-    run_clawflows disable toggle-workflow
-    assert_success
-
-    run_clawflows enable toggle-workflow
+    run_clawflows resume toggle-workflow
     assert_success
 
     assert_workflow_enabled "toggle-workflow"
+    assert_workflow_not_paused "toggle-workflow"
 }
 
 @test "recovery: workflow still works after backup/restore cycle" {

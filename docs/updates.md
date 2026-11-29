@@ -1,5 +1,9 @@
 # Updates
 
+## Sun, Nov 29
+
+- ⏸️ **Pause is here, enable/disable is gone!** — Way fewer buttons, way more banana. If you have a workflow, it's ON. `clawflows pause <name>` stops its scheduled runs (you can still run it yourself anytime), `clawflows resume <name>` starts them again, and `clawflows delete <name>` now removes ANY workflow — yours or one you installed from a friend. Old not-enabled workflows come along as paused so nothing surprises you 🍌
+
 ## Sat, Nov 28
 
 - 🦞 **Road-tested on OpenClaw 2026.11** — Ran the whole install → enable → run → uninstall loop against a real gateway. `clawflows uninstall` now actually removes the scheduler (by job id — `--name` was never a thing, oops!), tells you the truth when it can't reach the gateway, and the scheduler check sees disabled jobs and giant job lists so you never get two schedulers fighting over one banana 🍌
