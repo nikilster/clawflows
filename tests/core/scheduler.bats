@@ -298,6 +298,39 @@ scheduled_workflow() {
     refute_output --partial "cron remove"
 }
 
+@test "setup-scheduler: repairs a scheduler that points at another copy of the CLI" {
+    mock_openclaw "cron-stale"
+
+    run_clawflows setup-scheduler
+    assert_success
+    assert_output --partial "Scheduler repaired"
+
+    run cat "${TEST_TMPDIR}/openclaw.log"
+    assert_output --partial "cron add"
+    assert_output --partial "'${CLAWFLOWS_DIR}/system/cli/clawflows' run-due"
+    assert_output --partial "cron remove job-stale-1"
+}
+
+@test "enable: repairs a stale scheduler when a scheduled workflow is enabled" {
+    mock_openclaw "cron-stale"
+    create_custom_workflow "stale-fix" "⏰" "Scheduled" "9am"
+
+    run_clawflows enable stale-fix
+    assert_success
+
+    run cat "${TEST_TMPDIR}/openclaw.log"
+    assert_output --partial "cron remove job-stale-1"
+}
+
+@test "test environment: never reaches the real openclaw, home folder or clawflows.ai" {
+    # setup() mocks openclaw; a fresh environment must default to "not found"
+    setup_test_environment
+    [ "${OPENCLAW_CMD+set}" = "set" ]
+    [ -z "$OPENCLAW_CMD" ]
+    [[ "$HOME" == "${TEST_TMPDIR}"/* ]]
+    [[ "$CLAWFLOWS_HUB_URL" == http://127.0.0.1:* ]]
+}
+
 @test "setup-scheduler: replaces the old agent-turn scheduler" {
     mock_openclaw "cron-json-legacy"
 

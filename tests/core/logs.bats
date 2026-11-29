@@ -152,3 +152,31 @@ teardown() {
     today="$(date +%Y-%m-%d)"
     [ -d "${CLAWFLOWS_DIR}/system/runs/${today}/test-workflow" ]
 }
+
+# ============================================================================
+# Hand-written log lines
+# ============================================================================
+
+@test "logs: survives oddly shaped lines in runs.jsonl" {
+    mkdir -p "${CLAWFLOWS_DIR}/system"
+    {
+        echo '["not","an","entry"]'
+        echo '"just a string"'
+        echo '{"timestamp":20261128,"workflow":"odd-wf","trigger":"manual","output":{"sent":true}}'
+        echo '{"timestamp":"2026-11-28T20:15:00-08:00","workflow":"good-wf","trigger":"scheduled","output":null}'
+        printf '{"timestamp":"2026-11-28T20:16:00-08:00","workflow":"bytes-wf","trigger":"manual","output":"bad \xff byte"}\n'
+        echo 'not json at all'
+    } > "${CLAWFLOWS_DIR}/system/runs.jsonl"
+
+    run_clawflows logs
+    assert_success
+    assert_output --partial "odd-wf"
+    assert_output --partial '{"sent": true}'
+    assert_output --partial "good-wf"
+    assert_output --partial "bytes-wf"
+    refute_output --partial "Traceback"
+
+    run_clawflows logs odd-wf 2026
+    assert_success
+    assert_output --partial "odd-wf"
+}
