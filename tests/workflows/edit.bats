@@ -56,7 +56,7 @@ for e in data:
     run_clawflows edit test-workflow
 
     assert_success
-    assert_output --partial "updated registry to created version"
+    assert_output --partial "updated registry.json to created version"
 
     # Now should point to created
     local after_path

@@ -12,35 +12,37 @@ teardown() {
     teardown_test_environment
 }
 
+# The block is deliberately short: it is injected into the agent's prompt on
+# every turn. Detailed guidance lives in docs/creating-workflows.md and
+# system/AGENT.md, and the block points the agent at them.
+
+GUIDE="${TESTS_DIR}/../docs/creating-workflows.md"
+AGENT_GUIDE="${TESTS_DIR}/../system/AGENT.md"
+
 # ============================================================================
-# Creating Workflows Section
+# Creating Workflows
 # ============================================================================
 
-@test "build_block: includes creating workflows section with file reference" {
+@test "build_block: points at the creating-workflows guide" {
     run_clawflows sync-agent
 
     assert_success
     run cat "$AGENTS_MD"
-    assert_output --partial "### Creating Workflows"
     assert_output --partial "docs/creating-workflows.md"
 }
 
-@test "build_block: directs agent to read creating-workflows guide before creating" {
+@test "build_block: directs agent to read the guide before creating" {
     run_clawflows sync-agent
 
     assert_success
     run cat "$AGENTS_MD"
-    assert_output --partial "read"
-    assert_output --partial "first and follow it"
+    assert_output --partial "read this BEFORE creating a workflow"
 }
 
-@test "build_block: mentions create auto-enables and warns against manual enable" {
-    run_clawflows sync-agent
-
-    assert_success
-    run cat "$AGENTS_MD"
-    assert_output --partial "auto-enables the workflow"
-    assert_output --partial "do NOT run"
+@test "guide: says create auto-enables and warns against manual enable" {
+    run cat "$GUIDE"
+    assert_output --partial "auto-enables"
+    assert_output --partial "You do NOT need to run \`clawflows enable\`"
     assert_output --partial "re-read your AGENTS.md"
 }
 
@@ -75,62 +77,36 @@ teardown() {
 }
 
 # ============================================================================
-# Simple Workflow Guidance
+# Workflow-writing guidance lives in the guide the block points at
 # ============================================================================
 
-@test "build_block: includes simple workflow guidance section" {
-    run_clawflows sync-agent
-
-    assert_success
-    run cat "$AGENTS_MD"
-    assert_output --partial "Keep Workflows Simple"
-}
-
-@test "build_block: advises plain language and short steps" {
-    run_clawflows sync-agent
-
-    assert_success
-    run cat "$AGENTS_MD"
-    assert_output --partial "Plain language"
+@test "guide: advises plain language and short steps" {
+    run cat "$GUIDE"
+    assert_output --partial "simple and clear"
+    assert_output --partial "plain language"
     assert_output --partial "Fewer steps is better"
 }
 
-# ============================================================================
-# Generic Workflow Guidance
-# ============================================================================
-
-@test "build_block: includes generic workflow guidance section" {
-    run_clawflows sync-agent
-
-    assert_success
-    run cat "$AGENTS_MD"
-    assert_output --partial "Keep Workflows Generic"
+@test "guide: includes generic workflow guidance section" {
+    run cat "$GUIDE"
+    assert_output --partial "## Keep Workflows Generic"
 }
 
-@test "build_block: warns against hardcoding user details" {
-    run_clawflows sync-agent
-
-    assert_success
-    run cat "$AGENTS_MD"
-    assert_output --partial "Never hardcode"
-    assert_output --partial "name, location, timezone"
+@test "guide: warns against hardcoding user details" {
+    run cat "$GUIDE"
+    assert_output --partial "Never hardcode personal details"
+    assert_output --partial "Names, locations, timezones"
 }
 
-@test "build_block: includes bad and good examples" {
-    run_clawflows sync-agent
-
-    assert_success
-    run cat "$AGENTS_MD"
-    assert_output --partial "Bad:"
-    assert_output --partial "Good:"
+@test "guide: includes bad and good examples" {
+    run cat "$GUIDE"
+    assert_output --partial "**Bad:**"
+    assert_output --partial "**Good:**"
 }
 
-@test "build_block: advises runtime discovery over hardcoded values" {
-    run_clawflows sync-agent
-
-    assert_success
-    run cat "$AGENTS_MD"
-    assert_output --partial "Discover at runtime"
+@test "guide: advises runtime discovery over hardcoded values" {
+    run cat "$GUIDE"
+    assert_output --partial "discover them at runtime"
 }
 
 # ============================================================================
@@ -146,22 +122,42 @@ teardown() {
     assert_output --partial "<!-- clawflows:end -->"
 }
 
-@test "build_block: includes CLI commands section" {
+@test "build_block: points at CLI help rather than listing commands" {
     run_clawflows sync-agent
 
     assert_success
     run cat "$AGENTS_MD"
-    assert_output --partial "### CLI Commands"
+    assert_output --partial "### References"
+    assert_output --partial "clawflows --help"
     assert_output --partial "clawflows list"
-    assert_output --partial "clawflows enable"
 }
 
-@test "build_block: includes sharing workflows section" {
+@test "build_block: points at the agent guide for sharing and sync" {
     run_clawflows sync-agent
 
     assert_success
     run cat "$AGENTS_MD"
-    assert_output --partial "### Sharing Workflows"
+    assert_output --partial "system/AGENT.md"
+    assert_output --partial "(install, sync, sharing)"
+}
+
+@test "build_block: warns against editing the registry and changing visibility" {
+    run_clawflows sync-agent
+
+    assert_success
+    run cat "$AGENTS_MD"
+    assert_output --partial "Never edit \`registry.json\` directly"
+    assert_output --partial "Visibility defaults to public"
+}
+
+@test "build_block: stays small with no workflows enabled" {
+    run_clawflows sync-agent
+
+    assert_success
+    # Every character here is paid for on every agent turn
+    local size
+    size="$(awk '/clawflows:start/,/clawflows:end/' "$AGENTS_MD" | wc -c | tr -d ' ')"
+    [ "$size" -lt 4500 ]
 }
 
 @test "build_block: shows no workflows message when none enabled" {
