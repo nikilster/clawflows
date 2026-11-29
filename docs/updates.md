@@ -1,5 +1,9 @@
 # Updates
 
+## Sat, Nov 28
+
+- ⏰ **Scheduled runs get their own room** — `clawflows run <name> --scheduled --scheduled-time "<HH:MM>"` now runs each due workflow in its own lightweight, isolated session (one per workflow, day, and time slot) and logs it as `trigger: scheduled`. The scheduler just calls the CLI instead of doing everything itself — every banana gets its own peel! Failed runs no longer bump the run count either 🍌
+
 ## Sat, Mar 28
 
 - 🟢 **Fixed CI tests for `submit`** — The `submit` command was `die`-ing when it couldn't detect a GitHub remote or username, even though the workflow was already copied successfully. Now those PR automation failures are warnings, not fatal errors — because the banana is already in the basket, we just couldn't mail it yet! CI goes green for the first time in 5 commits 🍌

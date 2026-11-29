@@ -145,6 +145,7 @@ cmd_help() {
 
   printf "\n${H}▶️  Running${R}\n"
   printf "  ${CMD}run ${M}<name>${R}           Run a workflow now (invokes your agent)\n"
+  printf "  ${CMD}run ${M}<name>${R} --scheduled --scheduled-time ${M}<HH:MM>${R}  Run a due scheduled slot (for the scheduler)\n"
   printf "  ${CMD}logs ${M}[name] [date]${R}   Show recent run logs\n"
 
   printf "\n${H}🔧 Managing${R}\n"
@@ -1079,6 +1080,9 @@ _build_block() {
   lines+=("1. Match the user's request to a workflow in the Enabled Workflows list below")
   lines+=("2. Run \`clawflows run <name> --input \"<the user's message>\"\` — always pass the user's original message text as --input so the workflow has context")
   lines+=("")
+  lines+=("### Running a Scheduled Workflow")
+  lines+=("When the scheduler says a workflow is due, run \`clawflows run <name> --scheduled --scheduled-time \"<HH:MM>\"\`. It runs the workflow in its own isolated session and logs the run with \`trigger: scheduled\`. Add \`--session-key <key>\` only if you need a specific session; one is generated per workflow, day, and time slot by default.")
+  lines+=("")
   lines+=("### After Enabling or Creating a Workflow")
   lines+=("Read the WORKFLOW.md and check what services it references (\`**X skill**\` patterns like \`**email skill**\`, \`**calendar skill**\`). For each:")
   lines+=("- Check if you have access to it")
@@ -1638,9 +1642,15 @@ cmd_run() {
   local name="$1"
   shift
   local input=""
+  local trigger="manual"
+  local scheduled_time=""
+  local session_key=""
   while [ $# -gt 0 ]; do
     case "$1" in
-      --input) shift; input="$1"; shift ;;
+      --input) shift; input="${1:-}"; shift ;;
+      --scheduled) trigger="scheduled"; shift ;;
+      --scheduled-time) shift; scheduled_time="${1:-}"; shift ;;
+      --session-key) shift; session_key="${1:-}"; shift ;;
       *) shift ;;
     esac
   done
@@ -1671,7 +1681,11 @@ cmd_run() {
   local oc
   oc="$(_find_openclaw)"
   if [ -n "$oc" ]; then
-    echo "Running $name — check your chat with your agent for results."
+    if [ "$trigger" = "scheduled" ]; then
+      echo "Running $name for scheduled slot ${scheduled_time:-unknown}."
+    else
+      echo "Running $name — check your chat with your agent for results."
+    fi
     echo ""
     local input_block=""
     if [ -n "$input" ]; then
@@ -1681,22 +1695,77 @@ The user's message that triggered this workflow:
 $input
 "
     fi
-    "$oc" agent --agent main -m "Run the $name workflow by following $wf_file.$input_block
+
+    local scheduled_block=""
+    local scheduled_json=""
+    if [ "$trigger" = "scheduled" ]; then
+      scheduled_block="
+This is a scheduled workflow run. Execute the workflow instructions directly in this session."
+      if [ -n "$scheduled_time" ]; then
+        scheduled_block="$scheduled_block The scheduled time slot is $scheduled_time."
+        scheduled_json=",\"scheduled_time\":\"$scheduled_time\""
+      fi
+      if [ -z "$session_key" ]; then
+        local safe_name safe_slot today
+        safe_name="$(printf '%s' "$name" | tr -c 'A-Za-z0-9_-' '-')"
+        safe_slot="$(printf '%s' "${scheduled_time:-now}" | tr -c '0-9A-Za-z_-' '-')"
+        today="$(date +%Y-%m-%d)"
+        session_key="agent:main:clawflows-$safe_name-$today-$safe_slot"
+      fi
+    fi
+
+    local message_file
+    message_file="$(mktemp)"
+    cat > "$message_file" <<RUNMSG
+Run the $name workflow by following $wf_file.$input_block$scheduled_block
 
 After running, append one JSONL line to $runs_file describing what you did:
 
 cat >> $runs_file << 'EOF'
-{\"timestamp\":\"<ISO timestamp now>\",\"workflow\":\"$name\",\"trigger\":\"manual\",\"output\":\"<what you actually did>\"}
+{"timestamp":"<ISO timestamp now>","workflow":"$name","trigger":"$trigger"$scheduled_json,"output":"<what you actually did>"}
 EOF
 
 The 'output' field must describe the concrete user-facing actions you took — name channels, targets, and what was sent/changed. Examples:
-- \"Sent morning briefing to Telegram 345754343: 65F NYC, 3 meetings, top goal ship clawflows v2.\"
-- \"Archived 8 junk emails, flagged 2 urgent (from Stripe, from landlord). No replies sent.\"
-- \"Turned off Lutron main lights, set Hue living room to dim red, started Sonos meditation playlist at volume 3.\"
-- \"No nudge sent. User on 'fix dave' timer, exercised today, aligned with goals.\"
-- \"Blocked: browser tool unavailable. No DoorDash check performed.\"
+- "Sent morning briefing to Telegram 345754343: 65F NYC, 3 meetings, top goal ship clawflows v2."
+- "Archived 8 junk emails, flagged 2 urgent (from Stripe, from landlord). No replies sent."
+- "Turned off Lutron main lights, set Hue living room to dim red, started Sonos meditation playlist at volume 3."
+- "No nudge sent. User on 'fix dave' timer, exercised today, aligned with goals."
+- "Blocked: browser tool unavailable. No DoorDash check performed."
 
-Do NOT write vague summaries like 'ran workflow'. Say what was sent, what was changed, and to whom."
+Do NOT write vague summaries like 'ran workflow'. Say what was sent, what was changed, and to whom.
+RUNMSG
+
+    local run_status=0
+    if [ "$trigger" = "scheduled" ]; then
+      local gateway_params
+      gateway_params="$(MESSAGE_FILE="$message_file" SESSION_KEY="$session_key" python3 - <<'PY'
+import json
+import os
+import time
+
+with open(os.environ["MESSAGE_FILE"], encoding="utf-8") as fh:
+    message = fh.read()
+
+print(json.dumps({
+    "message": message,
+    "agentId": "main",
+    "sessionKey": os.environ["SESSION_KEY"],
+    "deliver": False,
+    "timeout": 600,
+    "bootstrapContextMode": "lightweight",
+    "bootstrapContextRunKind": "cron",
+    "idempotencyKey": f"clawflows-{int(time.time() * 1000)}-{os.getpid()}",
+}))
+PY
+)"
+      "$oc" gateway call agent --params "$gateway_params" --expect-final --timeout 630000 || run_status=$?
+    elif [ -n "$session_key" ]; then
+      "$oc" agent --agent main --session-key "$session_key" --message-file "$message_file" || run_status=$?
+    else
+      "$oc" agent --agent main --message-file "$message_file" || run_status=$?
+    fi
+    rm -f "$message_file"
+    [ $run_status -eq 0 ] || return $run_status
     # Increment run count in registry
     _json_increment_run_count "$name"
   else
@@ -2529,7 +2598,7 @@ cmd_web() {
 case "$1" in
   list)      cmd_list "${2:-all}" ;;
   create)    cmd_create "${2:-}" "${3:-}" ;;
-  run)       [ $# -ge 2 ] || die "usage: clawflows run <name> [--input <text>]"; shift; cmd_run "$@" ;;
+  run)       [ $# -ge 2 ] || die "usage: clawflows run <name> [--input <text>] [--scheduled] [--scheduled-time <HH:MM>] [--session-key <key>]"; shift; cmd_run "$@" ;;
   count-run) [ $# -ge 2 ] || die "usage: clawflows count-run <name>"; cmd_count_run "$2" ;;
   logs)      cmd_logs "${2:-}" "${3:-}" ;;
   enable)    [ $# -ge 2 ] || die "usage: clawflows enable <name>"; cmd_enable "$2" ;;
