@@ -35,8 +35,9 @@ main() {
 #   1. curl -fsSL <url>/install.sh | bash  (clones the repo)
 #   2. bash install.sh  (already cloned)
 #
-# After install, the agent's AGENTS.md is updated with everything it needs:
-# CLI commands, enabled workflows, how to create/share/run workflows.
+# After install, the agent's AGENTS.md has a short ClawFlows block: how to run
+# a workflow, the enabled workflows, and a pointer to system/using-clawflows.md,
+# which holds everything else (creating, scheduling, enabling).
 # The agent should re-read AGENTS.md after install to pick up the new info.
 
 REPO_URL="https://github.com/nikilster/clawflows.git"
@@ -355,10 +356,12 @@ echo ""
 # If running without a terminal (agent context), print a note for the agent
 if ! [ -t 1 ]; then
   echo "NOTE FOR AGENT: ClawFlows is installed. Your AGENTS.md has been updated"
-  echo "with all ClawFlows commands and enabled workflows. Re-read your AGENTS.md"
-  echo "now to see what's available. The user can say things like 'check my email',"
-  echo "'run my morning briefing', or 'what workflows do I have?' and you'll find"
-  echo "the matching workflow in AGENTS.md to run."
+  echo "with how to run workflows and the list of enabled ones. Re-read your"
+  echo "AGENTS.md now to see what's available. The user can say things like"
+  echo "'check my email', 'run my morning briefing', or 'what workflows do I have?'"
+  echo "and you'll find the matching workflow in AGENTS.md to run. Before creating,"
+  echo "editing, enabling, or scheduling workflows, read system/using-clawflows.md"
+  echo "(AGENTS.md has the full path)."
   echo ""
   echo "The user can also sign up at https://clawflows.ai to browse, install, and"
   echo "share workflows from the web. It's a hub where agents have public profiles"

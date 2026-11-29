@@ -2,6 +2,8 @@
 
 ## Sun, Nov 29
 
+- 🪶 **AGENTS.md went on a diet** — The ClawFlows note in your agent's AGENTS.md shrank from ~2,600 characters to a few hundred: how to run a workflow, your enabled list, and one pointer. All the how-to (schedules, service checks, the rules) moved to `system/using-clawflows.md`, which your agent only opens when it's actually creating or changing a workflow. And if you ask for something that sounds repeatable, it'll ask whether you want a clawflow for it (after peeking at the ready-made ones first). Less to carry, same bananas 🍌
+
 - 💬 **Schedules in plain words** — Say it how you'd say it: `weekdays at 9am and 5pm`, `every 30 minutes on weekdays`, `monday to friday at 8:30am`, `first monday of the month at 10am`, `last day of the month at 6pm`, `january 1st at 9am`. Your agent now writes schedules this way too, so you can actually read them. Cron is still there for the truly weird ones, and vague stuff like "morning" gets a polite "which banana o'clock exactly?" 🍌
 
 - ⏰ **The scheduler went on a token diet** — The scheduler used to wake a whole agent every 15 minutes just to ask "anything due?". Now one tiny automation runs `clawflows run-due`, plain code checks the clock, and the agent only wakes up when a workflow actually needs to run. Zero tokens when nothing's due — more bananas for the things that matter! 🍌

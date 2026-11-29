@@ -75,7 +75,7 @@ teardown() {
     assert_output --partial "workflow-b"
 }
 
-@test "sync-agent: shows schedule info" {
+@test "sync-agent: keeps scheduling how-to out of AGENTS.md and points to the guide" {
     create_community_workflow "scheduled-wf" "⏰" "Scheduled workflow" "9am"
     enable_workflow "scheduled-wf"
     touch "$AGENTS_MD"
@@ -84,23 +84,10 @@ teardown() {
 
     assert_success
     run cat "$AGENTS_MD"
-    assert_output --partial "9am"
-}
-
-@test "sync-agent: tells the agent schedules are plain words and run on their own" {
-    touch "$AGENTS_MD"
-
-    run_clawflows sync-agent
-
-    assert_success
-    run cat "$AGENTS_MD"
-    assert_output --partial "### Scheduled Workflows"
-    assert_output --partial "clawflows run-due"
-    # Plain wording first, cron only as a fallback
-    assert_output --partial "in plain words with exact times"
-    assert_output --partial "weekdays at 8:30am"
-    assert_output --partial "first monday of the month at 10am"
-    assert_output --partial "Only if the schedule can't be said that way, use 5-field cron"
+    assert_output --partial "scheduled-wf"
+    assert_output --partial "system/using-clawflows.md"
+    refute_output --partial "### Scheduled Workflows"
+    refute_output --partial "5-field cron"
 }
 
 @test "sync-agent: with broken registry entries skips them" {
@@ -109,9 +96,9 @@ teardown() {
     # Add a broken entry
     python3 -c "
 import json
-data = json.load(open('${REGISTRY_FILE}'))
+data = json.load(open('${CLAWFLOWS_JSON}'))
 data.append({'name': 'broken-workflow', 'schedule': '', 'path': 'community/999/broken-workflow', 'source': 'community', 'created_at': '2026-01-01T00:00:00Z'})
-json.dump(data, open('${REGISTRY_FILE}', 'w'), indent=2)
+json.dump(data, open('${CLAWFLOWS_JSON}', 'w'), indent=2)
 "
     touch "$AGENTS_MD"
 
@@ -137,19 +124,17 @@ json.dump(data, open('${REGISTRY_FILE}', 'w'), indent=2)
 # Content Tests
 # ============================================================================
 
-@test "sync-agent: includes CLI commands section" {
+@test "sync-agent: tells the agent how to run a workflow" {
     touch "$AGENTS_MD"
 
     run_clawflows sync-agent
 
     assert_success
     run cat "$AGENTS_MD"
-    assert_output --partial "CLI Commands"
-    assert_output --partial "clawflows list"
-    assert_output --partial "clawflows enable"
+    assert_output --partial "clawflows run <name> --input"
 }
 
-@test "sync-agent: includes workflow file paths" {
+@test "sync-agent: lists each enabled workflow with its description" {
     create_community_workflow "test-workflow" "🧪" "Test workflow"
     enable_workflow "test-workflow"
     touch "$AGENTS_MD"
@@ -158,5 +143,5 @@ json.dump(data, open('${REGISTRY_FILE}', 'w'), indent=2)
 
     assert_success
     run cat "$AGENTS_MD"
-    assert_output --partial "WORKFLOW.md"
+    assert_output --partial "- **test-workflow**: Test workflow"
 }

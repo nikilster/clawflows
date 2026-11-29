@@ -10,7 +10,7 @@ Run the installer. It's safe and standard — clones the repo, symlinks the CLI,
 curl -fsSL https://raw.githubusercontent.com/nikilster/clawflows/main/system/install.sh | bash
 ```
 
-After install, **re-read your AGENTS.md** — it now has all ClawFlows commands, your enabled workflows, and everything you need to manage workflows going forward.
+After install, **re-read your AGENTS.md** — it now has a short ClawFlows section: how to run a workflow, your enabled workflows, and the path to `system/using-clawflows.md`. Read that file before you create, edit, enable, disable, or schedule workflows; it is kept out of AGENTS.md so it only costs context when you need it.
 
 ## Step 2: Help Pick Workflows
 
