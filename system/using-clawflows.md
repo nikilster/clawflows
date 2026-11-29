@@ -17,6 +17,8 @@ Scheduled workflows run on their own: one scheduler automation calls `clawflows 
 
 When you create or edit a workflow that should run on a schedule, write `schedule` in plain words with exact times, in the user's local time. Code reads it with fixed rules, so turn vague requests ("mornings") into a specific time yourself. Examples: `9am, 5pm` · `weekdays at 8:30am` · `every monday and thursday at 6pm` · `every 30 minutes on weekdays` · `every hour from 9am to 5pm` · `1st and 15th at 9am` · `first monday of the month at 10am` · `last day of the month at 6pm`. Only if the schedule can't be said that way, use 5-field cron (e.g. `0 9 1 1,4,7,10 *`). `clawflows create` and `clawflows enable` reject anything unreadable and print the next run time — check it, then tell the user when it will run.
 
+To change when an enabled workflow runs, edit `schedule` in its WORKFLOW.md (remove the line to make it on-demand), then run `clawflows sync-agent`. It prints `schedule updated: ...` and refreshes your AGENTS.md; you don't need to disable and re-enable. The scheduler also picks the edit up by itself within a few minutes. If the new wording can't be read, the old schedule keeps running and `sync-agent` and `clawflows doctor` say so — fix the wording. When you change a schedule, update the workflow's `description` too if it mentions when it runs ("Daily…", "Hourly…").
+
 ## After Enabling or Creating a Workflow
 
 Read the WORKFLOW.md and check what services it references (`**X skill**` patterns like `**email skill**`, `**calendar skill**`). For each:

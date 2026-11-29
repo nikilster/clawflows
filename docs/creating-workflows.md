@@ -216,6 +216,8 @@ What it rejects (the workflow won't be created or enabled, and you get a message
 - An interval that doesn't divide evenly with no window, e.g. `every 7 minutes` — add `from … to …`
 - A weekday and a day of the month together, e.g. `monday the 1st`
 
+**Changing a schedule later:** edit `schedule` in the WORKFLOW.md (or remove the line to make it on-demand) and run `clawflows sync-agent`. No need to disable and re-enable — the scheduler also picks the edit up on its own within a few minutes. If the new wording can't be read, the old schedule keeps running and `clawflows doctor` tells you.
+
 **Cron as a fallback.** If a schedule can't be said in those words, use standard 5-field cron in local time (`minute hour day-of-month month day-of-week`), with `;` between several expressions:
 
 ```yaml

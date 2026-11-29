@@ -86,6 +86,7 @@ Scheduled workflows run on their own. One OpenClaw automation (`clawflows-schedu
 - `clawflows setup-scheduler` — install or repair the scheduler automation (the installer and `clawflows update` do this for you)
 
 Run history lives in `system/runs.jsonl` inside the ClawFlows install folder; read it with `clawflows logs [name] [date]`. If a scheduled run is missing from the logs, or a run was told to log somewhere else (a temp or test folder), the scheduler automation is pointing at the wrong copy of the CLI — run `clawflows setup-scheduler`, which detects that and repairs it.
-- `clawflows doctor` — flags any enabled schedule the scheduler can't understand
+- `clawflows doctor` — flags any enabled schedule the scheduler can't understand, and any WORKFLOW.md schedule that differs from the one the scheduler is using
+- `clawflows sync-agent` — after editing `schedule` in an enabled workflow's WORKFLOW.md, applies it right away (the scheduler also picks it up within a few minutes)
 
 When you create or edit a scheduled workflow, write `schedule` in plain words with exact times in the user's local time — for example `"weekdays at 9am"`, `"every 30 minutes"`, `"first monday of the month at 10am"`. Code reads it with fixed rules, so turn vague requests like "mornings" into a specific time yourself. Use 5-field cron only for a schedule the plain wording can't express. Then tell the user when it will run. See `docs/creating-workflows.md` for everything the wording accepts.

@@ -2,6 +2,7 @@
 
 ## Sun, Nov 29
 
+- ⏱️ **Schedule edits finally stick** — Change `schedule` in an enabled workflow's WORKFLOW.md and it used to be politely ignored until you disabled and re-enabled it. Now `clawflows sync-agent` (and the scheduler itself, within a few minutes) picks it up, and `clawflows doctor` tattles if the file and the scheduler ever disagree. No more bananas ripening on the wrong day 🍌
 - 🪶 **AGENTS.md went on a diet** — The ClawFlows note in your agent's AGENTS.md shrank from ~2,600 characters to a few hundred: how to run a workflow, your enabled list, and one pointer. All the how-to (schedules, service checks, the rules) moved to `system/using-clawflows.md`, which your agent only opens when it's actually creating or changing a workflow. And if you ask for something that sounds repeatable, it'll ask whether you want a clawflow for it (after peeking at the ready-made ones first). Less to carry, same bananas 🍌
 - 🔁 **Updates refresh AGENTS.md with the new code** — `clawflows update` used to rewrite your agent's ClawFlows note with the old version's wording (the one still in memory), so changes showed up one update late. Now the freshly pulled code does the writing. Fresh banana, every time 🍌
 - 🗓️ **Ask "what's scheduled?" and get a straight answer** — `clawflows list` now shows when each enabled workflow runs (or `on-demand`), and the AGENTS.md list shows it too. Your agent is told to answer from those instead of rummaging through the folder and finding a rotten banana 🍌

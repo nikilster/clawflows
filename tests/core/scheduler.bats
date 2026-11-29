@@ -272,6 +272,119 @@ scheduled_workflow() {
     assert_output --partial "can't be understood"
 }
 
+# ── Schedule edits after enabling ─────────────────────────────────────────────
+
+# Rewrite (or remove, when $2 is empty) the schedule line in a workflow's WORKFLOW.md
+edit_schedule() {
+    local wf_file="${COMMUNITY_DIR}/1/$1/WORKFLOW.md"
+    grep -v '^schedule:' "$wf_file" > "${wf_file}.tmp"
+    if [ -n "$2" ]; then
+        awk -v line="schedule: \"$2\"" 'NR==1 { print; print line; next } { print }' "${wf_file}.tmp" > "$wf_file"
+        rm -f "${wf_file}.tmp"
+    else
+        mv "${wf_file}.tmp" "$wf_file"
+    fi
+}
+
+registry_schedule() {
+    python3 -c "
+import json, sys
+for e in json.load(open(sys.argv[1])):
+    if e.get('name') == sys.argv[2]:
+        print(e.get('schedule', ''))
+" "$CLAWFLOWS_JSON" "$1"
+}
+
+@test "sync-agent: picks up a schedule edited in WORKFLOW.md" {
+    setup_agents_md
+    scheduled_workflow "edited-wf" "9am"
+    edit_schedule "edited-wf" "weekdays at 5pm"
+
+    run_clawflows sync-agent
+    assert_success
+    assert_output --partial "schedule updated: edited-wf now runs: weekdays at 5pm (was: 9am)"
+
+    run registry_schedule "edited-wf"
+    assert_output "weekdays at 5pm"
+    run cat "$AGENTS_MD"
+    assert_output --partial "**edited-wf** (weekdays at 5pm)"
+}
+
+@test "sync-agent: says nothing about schedules when none changed" {
+    setup_agents_md
+    scheduled_workflow "steady-wf" "9am"
+
+    run_clawflows sync-agent
+    assert_success
+    refute_output --partial "schedule updated"
+}
+
+@test "sync-agent: removing the schedule from WORKFLOW.md makes it on-demand" {
+    setup_agents_md
+    scheduled_workflow "unsched-wf" "9am"
+    edit_schedule "unsched-wf" ""
+
+    run_clawflows sync-agent
+    assert_success
+    assert_output --partial "unsched-wf now runs: on-demand (was: 9am)"
+
+    run registry_schedule "unsched-wf"
+    assert_output ""
+}
+
+@test "sync-agent: an unreadable edited schedule keeps the old one" {
+    setup_agents_md
+    scheduled_workflow "vague-edit" "9am"
+    edit_schedule "vague-edit" "sometime soon"
+
+    run_clawflows sync-agent
+    assert_success
+    assert_output --partial "can't understand schedule \"sometime soon\""
+    refute_output --partial "schedule updated"
+
+    run registry_schedule "vague-edit"
+    assert_output "9am"
+}
+
+@test "run-due: uses a schedule edited in WORKFLOW.md without re-enabling" {
+    scheduled_workflow "moved-wf" "9am"
+    edit_schedule "moved-wf" "5pm"
+
+    run_clawflows run-due --dry-run --now "2026-11-30 17:00"
+    assert_success
+    assert_output --partial "schedule updated: moved-wf"
+    assert_output --partial "moved-wf (17:00)"
+
+    run_clawflows run-due --dry-run --now "2026-11-30 09:00"
+    assert_success
+    refute_output --partial "moved-wf (09:00)"
+}
+
+@test "doctor: flags an edited schedule the scheduler can't understand" {
+    scheduled_workflow "drift-wf" "9am"
+    edit_schedule "drift-wf" "sometime soon"
+
+    run_clawflows doctor
+    assert_output --partial "drift-wf: WORKFLOW.md says schedule \"sometime soon\""
+    assert_output --partial "still running: 9am"
+}
+
+@test "doctor: flags a schedule edit that has not been applied yet" {
+    scheduled_workflow "pending-wf" "9am"
+    edit_schedule "pending-wf" "5pm"
+
+    run_clawflows doctor
+    assert_output --partial "pending-wf: WORKFLOW.md says: 5pm, but the scheduler is using: 9am"
+    assert_output --partial "clawflows sync-agent"
+}
+
+@test "doctor: healthy when WORKFLOW.md and the registry agree" {
+    scheduled_workflow "agree-wf" "9am"
+
+    run_clawflows doctor
+    assert_output --partial "All workflows look healthy"
+}
+
 # ── setup-scheduler ───────────────────────────────────────────────────────────
 
 @test "setup-scheduler: creates a command automation, not an agent turn" {

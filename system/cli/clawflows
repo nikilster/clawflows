@@ -768,6 +768,69 @@ with open('$tmpfile', 'w') as f:
   mv "$tmpfile" "$CLAWFLOWS_JSON"
 }
 
+_json_set_schedule() {
+  local name="$1" schedule="$2" tmpfile
+  tmpfile="$(mktemp)"
+  if python3 -c '
+import sys, json
+name, schedule, out = sys.argv[1:4]
+data = json.load(sys.stdin)
+for entry in data:
+    if isinstance(entry, dict) and entry.get("name") == name:
+        entry["schedule"] = schedule
+with open(out, "w") as f:
+    json.dump(data, f, indent=2)
+' "$name" "$schedule" "$tmpfile" <<< "$(_json_read)" 2>/dev/null; then
+    mv "$tmpfile" "$CLAWFLOWS_JSON"
+  else
+    rm -f "$tmpfile"
+  fi
+}
+
+# ── Keeping registry.json schedules in step with WORKFLOW.md ────────────────
+# The scheduler reads schedules from registry.json, which is filled in when a
+# workflow is enabled. These helpers carry later edits to a WORKFLOW.md's
+# `schedule` across, so an edit takes effect without disable + enable.
+
+# List enabled workflows whose WORKFLOW.md schedule differs from registry.json.
+# One line each, fields split by the unit separator (a tab would swallow an
+# empty field): name, registry schedule, WORKFLOW.md schedule.
+_schedule_drift() {
+  local sep=$'\037' name path reg_sched file_sched wf_file
+  while IFS="$sep" read -r name path reg_sched; do
+    [ -n "$name" ] || continue
+    wf_file="$CLAWFLOWS_DIR/clawflows/$path/WORKFLOW.md"
+    [ -f "$wf_file" ] || continue
+    file_sched="$(get_field "$wf_file" schedule)"
+    if [ "$file_sched" != "$reg_sched" ]; then
+      printf '%s%s%s%s%s\n' "$name" "$sep" "$reg_sched" "$sep" "$file_sched"
+    fi
+  done <<< "$(python3 -c "
+import sys, json
+for e in json.load(sys.stdin):
+    if isinstance(e, dict) and e.get('name') and e.get('path'):
+        print('\x1f'.join([e['name'], e['path'], e.get('schedule') or '']))
+" <<< "$(_json_read)" 2>/dev/null || true)"
+}
+
+# Copy changed WORKFLOW.md schedules into registry.json. Prints one line per
+# change. A schedule the engine can't read is left alone (the old one keeps
+# running) with a warning on stderr.
+_refresh_schedules() {
+  local sep=$'\037' drift name reg_sched file_sched
+  drift="$(_schedule_drift)"
+  [ -n "$drift" ] || return 0
+  while IFS="$sep" read -r name reg_sched file_sched; do
+    [ -n "$name" ] || continue
+    if [ -n "$file_sched" ] && ! _schedule_engine normalize "$file_sched" >/dev/null 2>&1; then
+      echo "warning: $name: can't understand schedule \"$file_sched\" in its WORKFLOW.md — still using: ${reg_sched:-on-demand}" >&2
+      continue
+    fi
+    _json_set_schedule "$name" "$file_sched"
+    echo "schedule updated: $name now runs: ${file_sched:-on-demand} (was: ${reg_sched:-on-demand})"
+  done <<< "$drift"
+}
+
 # ── Helpers ─────────────────────────────────────────────────────────────────
 
 cmd_help() {
@@ -1768,6 +1831,18 @@ for entry in json.load(sys.stdin):
     fi
   done <<< "$sched_lines"
 
+  # Check each WORKFLOW.md schedule matches the one the scheduler is using
+  local drift_sep=$'\037' drift_name drift_reg drift_file
+  while IFS="$drift_sep" read -r drift_name drift_reg drift_file; do
+    [ -n "$drift_name" ] || continue
+    if [ -n "$drift_file" ] && ! _schedule_engine normalize "$drift_file" >/dev/null 2>&1; then
+      echo "  ⚠️  $drift_name: WORKFLOW.md says schedule \"$drift_file\", which can't be understood — still running: ${drift_reg:-on-demand}. Fix the wording in WORKFLOW.md."
+    else
+      echo "  ⚠️  $drift_name: WORKFLOW.md says: ${drift_file:-on-demand}, but the scheduler is using: ${drift_reg:-on-demand}. Run \`clawflows sync-agent\` to apply it."
+    fi
+    issues=$((issues + 1))
+  done <<< "$(_schedule_drift)"
+
   if [ "$issues" -eq 0 ]; then
     echo "  ✅ All workflows look healthy!"
     echo "     All registry.json entries point to valid files."
@@ -1779,6 +1854,18 @@ for entry in json.load(sys.stdin):
 }
 
 cmd_sync() {
+  # Pick up schedule edits made in WORKFLOW.md since the workflow was enabled.
+  local changed
+  changed="$(_refresh_schedules)" || true
+  if [ -n "$changed" ]; then
+    echo "$changed"
+    local oc
+    oc="$(_find_openclaw)"
+    if [ -n "$oc" ]; then
+      _ensure_scheduler "$oc" >/dev/null 2>&1 || true
+    fi
+  fi
+
   local block
   block="$(_build_block)"
 
@@ -2508,6 +2595,15 @@ cmd_run_due() {
   local state_file="$CLAWFLOWS_DIR/system/scheduler-state.json"
   local log_file="$CLAWFLOWS_DIR/system/scheduler.log"
   mkdir -p "$CLAWFLOWS_DIR/system"
+
+  # Pick up schedule edits made in WORKFLOW.md since the workflow was enabled,
+  # and refresh AGENTS.md so the agent sees the new times.
+  local changed
+  changed="$(_refresh_schedules 2>/dev/null)" || true
+  if [ -n "$changed" ]; then
+    echo "$changed"
+    cmd_sync >/dev/null 2>&1 || true
+  fi
 
   local due
   due="$(_schedule_engine due "$CLAWFLOWS_JSON" "$state_file" "$now" "$dry")" \

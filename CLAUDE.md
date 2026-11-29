@@ -34,6 +34,7 @@ clawflows/
 - `schedule` is plain wording with exact times in local time (`"weekdays at 9am"`, `"every 30 minutes"`, `"first monday of the month at 10am"`) — the preferred, human-readable format — or 5-field cron (`;` between expressions) for anything the wording can't say. The engine turns wording into cron internally with fixed rules; it never guesses, so vague words (`"morning"`) are rejected at create/enable. Internally cron is extended with `L` (last day of month) and `d#n` / `dL` (nth / last weekday)
 - When adding wording, add it to `parse_wording()`/`parse_interval()` in `_schedule_engine()`, document it in `docs/creating-workflows.md`, and add a case to `tests/core/scheduler.bats`
 - Fired slots are tracked in `system/scheduler-state.json` so a slot never runs twice; a late tick looks back up to 60 minutes
+- The registry's `schedule` is copied from WORKFLOW.md at enable/create/install. `_refresh_schedules()` (called by `sync-agent` and every `run-due`) carries later WORKFLOW.md edits across; an unreadable edit is skipped and the old schedule keeps running. `clawflows doctor` reports any difference
 - `_ensure_scheduler()` creates the automation and replaces the old agent-turn scheduler; on OpenClaw without `--command` it falls back to an agent-turn job that reads `system/scheduler.md`
 
 ### What's Gitignored
