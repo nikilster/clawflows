@@ -90,6 +90,34 @@ teardown() {
     refute_output --partial "5-field cron"
 }
 
+@test "sync-agent: shows when each enabled workflow runs" {
+    create_custom_workflow "morning-wf" "🌅" "Morning workflow" "9am, 5pm"
+    create_custom_workflow "manual-wf" "🖐" "Manual workflow"
+    enable_workflow "morning-wf"
+    enable_workflow "manual-wf"
+    touch "$AGENTS_MD"
+
+    run_clawflows sync-agent
+
+    assert_success
+    run cat "$AGENTS_MD"
+    assert_output --partial "- **morning-wf** (9am, 5pm): Morning workflow"
+    assert_output --partial "- **manual-wf** (on-demand): Manual workflow"
+}
+
+@test "sync-agent: tells the agent to trust the list for what is enabled or scheduled" {
+    create_custom_workflow "morning-wf" "🌅" "Morning workflow" "9am, 5pm"
+    enable_workflow "morning-wf"
+    touch "$AGENTS_MD"
+
+    run_clawflows sync-agent
+
+    assert_success
+    run cat "$AGENTS_MD"
+    assert_output --partial "\`on-demand\` = only when asked"
+    assert_output --partial "trust this list or \`clawflows list\`, not files in the ClawFlows folder"
+}
+
 @test "sync-agent: with broken registry entries skips them" {
     create_community_workflow "valid-workflow" "✅" "Valid workflow"
     enable_workflow "valid-workflow"
@@ -143,5 +171,5 @@ json.dump(data, open('${CLAWFLOWS_JSON}', 'w'), indent=2)
 
     assert_success
     run cat "$AGENTS_MD"
-    assert_output --partial "- **test-workflow**: Test workflow"
+    assert_output --partial "- **test-workflow** (on-demand): Test workflow"
 }

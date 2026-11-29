@@ -5,6 +5,7 @@
 load '../test_helper'
 
 GUIDE="${TESTS_DIR}/../system/using-clawflows.md"
+CREATE_GUIDE="${TESTS_DIR}/../docs/creating-workflows.md"
 
 setup() {
     setup_test_environment
@@ -97,7 +98,7 @@ block() {
     assert_success
     run cat "$AGENTS_MD"
     assert_output --partial "### Enabled Workflows"
-    assert_output --partial "- **test-wf**: A test workflow"
+    assert_output --partial "- **test-wf** (on-demand): A test workflow"
 }
 
 @test "build_block: each enabled workflow adds exactly one line" {
@@ -113,8 +114,9 @@ block() {
     local after
     after="$(block | wc -l | tr -d ' ')"
 
-    # "No workflows enabled" line becomes a heading, plus one line per workflow
-    [ "$after" -eq $((before + 2)) ]
+    # "No workflows enabled" line becomes a heading and a one-line note,
+    # plus one line per workflow
+    [ "$after" -eq $((before + 3)) ]
 }
 
 # ============================================================================
@@ -170,8 +172,59 @@ block() {
     assert_output --partial "Visibility defaults to public"
 }
 
+@test "guide: says to answer schedule questions from the list, not from files" {
+    run cat "$GUIDE"
+    assert_output --partial "run \`clawflows list\` for the current state"
+    assert_output --partial "Do not open or search files in the ClawFlows folder"
+}
+
+@test "guide: says how to repair a scheduler pointing at the wrong CLI" {
+    run cat "$GUIDE"
+    assert_output --partial "clawflows setup-scheduler"
+}
+
 @test "guide: every file it references exists" {
     local root="${TESTS_DIR}/.."
     [ -f "$root/system/AGENT.md" ]
     [ -f "$root/docs/creating-workflows.md" ]
+}
+
+# ============================================================================
+# Workflow-writing guidance lives in docs/creating-workflows.md
+# ============================================================================
+
+@test "creating guide: says create auto-enables and warns against manual enable" {
+    run cat "$CREATE_GUIDE"
+    assert_output --partial "auto-enables"
+    assert_output --partial "You do NOT need to run \`clawflows enable\`"
+    assert_output --partial "re-read your AGENTS.md"
+}
+
+@test "creating guide: advises plain language and short steps" {
+    run cat "$CREATE_GUIDE"
+    assert_output --partial "simple and clear"
+    assert_output --partial "plain language"
+    assert_output --partial "Fewer steps is better"
+}
+
+@test "creating guide: includes generic workflow guidance section" {
+    run cat "$CREATE_GUIDE"
+    assert_output --partial "## Keep Workflows Generic"
+}
+
+@test "creating guide: warns against hardcoding user details" {
+    run cat "$CREATE_GUIDE"
+    assert_output --partial "Never hardcode personal details"
+    assert_output --partial "Names, locations, timezones"
+}
+
+@test "creating guide: includes bad and good examples" {
+    run cat "$CREATE_GUIDE"
+    assert_output --partial "**Bad:**"
+    assert_output --partial "**Good:**"
+}
+
+@test "creating guide: advises runtime discovery over hardcoded values" {
+    run cat "$CREATE_GUIDE"
+    assert_output --partial "discover them at runtime"
 }

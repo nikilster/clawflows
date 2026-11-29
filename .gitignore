@@ -3,6 +3,7 @@ clawflows/created/*
 clawflows/community/*
 !clawflows/community/.gitkeep
 clawflows/registry.json
+clawflows/clawflows.json*
 system/runs/
 system/runs.jsonl
 system/scheduler-state.json

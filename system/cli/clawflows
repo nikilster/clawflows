@@ -587,14 +587,18 @@ Write it plainly, e.g. \"9am, 5pm\", \"weekdays at 8:30am\", \"every 30 minutes\
 SCHEDULER_TICK="*/5 * * * *"
 
 # Print "<id> <kind>" for every clawflows-scheduler job, one per line.
-# kind is "command" for the zero-token run-due job, "legacy" for the old
-# agent-turn job. Returns non-zero when the job list could not be read
-# (e.g. Gateway down), so callers can tell "none" apart from "couldn't check".
+# kind is "command" for the zero-token run-due job of THIS install, "stale"
+# for a run-due job that points at some other copy of the CLI (a deleted
+# install, a test folder), and "legacy" for the old agent-turn job. A stale
+# job would read the wrong registry and log runs to the wrong folder.
+# Returns non-zero when the job list could not be read (e.g. Gateway down),
+# so callers can tell "none" apart from "couldn't check".
 _scheduler_jobs() {
   local oc="$1" jobs
   jobs="$("$oc" cron list --all --json </dev/null 2>/dev/null)" || return 1
   python3 -c '
 import sys, json
+cli = sys.argv[1]
 try:
     data = json.load(sys.stdin)
 except Exception:
@@ -605,9 +609,12 @@ for job in jobs:
         continue
     payload = job.get("payload") or {}
     argv = " ".join(str(a) for a in (payload.get("argv") or []))
-    kind = "command" if payload.get("kind") == "command" and "run-due" in argv else "legacy"
+    if payload.get("kind") == "command" and "run-due" in argv:
+        kind = "command" if cli in argv else "stale"
+    else:
+        kind = "legacy"
     print(job["id"], kind)
-' <<< "$jobs" 2>/dev/null
+' "$CLAWFLOWS_DIR/system/cli/clawflows" <<< "$jobs" 2>/dev/null
 }
 
 # Print the id of every clawflows-scheduler job, one per line.
@@ -621,11 +628,12 @@ _scheduler_job_ids() {
   return 0
 }
 
-# Make sure exactly the zero-token scheduler exists, replacing the old
-# agent-turn scheduler if present. Prints one status word:
-#   ok | created | upgraded | legacy | unreachable | failed
+# Make sure exactly the zero-token scheduler exists and runs this install's
+# CLI, replacing the old agent-turn scheduler or one that points at another
+# copy of the CLI. Prints one status word:
+#   ok | created | upgraded | repaired | legacy | unreachable | failed
 _ensure_scheduler() {
-  local oc="$1" jobs id kind has_command=false legacy_ids=""
+  local oc="$1" jobs id kind has_command=false legacy_ids="" stale_ids=""
   if ! jobs="$(_scheduler_jobs "$oc")"; then
     echo "unreachable"
     return 1
@@ -634,13 +642,15 @@ _ensure_scheduler() {
     [ -n "$id" ] || continue
     if [ "$kind" = "command" ]; then
       has_command=true
+    elif [ "$kind" = "stale" ]; then
+      stale_ids="$stale_ids $id"
     else
       legacy_ids="$legacy_ids $id"
     fi
   done <<< "$jobs"
 
   if $has_command; then
-    for id in $legacy_ids; do
+    for id in $legacy_ids $stale_ids; do
       "$oc" cron remove "$id" </dev/null >/dev/null 2>&1 || true
     done
     echo "ok"
@@ -653,10 +663,12 @@ _ensure_scheduler() {
       --cron "$SCHEDULER_TICK" \
       --command "'$cli' run-due" \
       --no-deliver </dev/null >/dev/null 2>&1; then
-    for id in $legacy_ids; do
+    for id in $legacy_ids $stale_ids; do
       "$oc" cron remove "$id" </dev/null >/dev/null 2>&1 || true
     done
-    if [ -n "$legacy_ids" ]; then echo "upgraded"; else echo "created"; fi
+    if [ -n "$stale_ids" ]; then echo "repaired"
+    elif [ -n "$legacy_ids" ]; then echo "upgraded"
+    else echo "created"; fi
     return 0
   fi
 
@@ -769,7 +781,7 @@ cmd_help() {
   printf "\nUsage: ${H}clawflows${R} [command] [args]\n"
 
   printf "\n${H}📋 Browsing${R}\n"
-  printf "  ${CMD}list${R}                 Show all workflows (enabled + available)\n"
+  printf "  ${CMD}list${R}                 Show all workflows and when each runs\n"
   printf "  ${CMD}list enabled${R}         Show only enabled workflows\n"
   printf "  ${CMD}list available${R}       Show only available workflows\n"
 
@@ -905,7 +917,10 @@ _workflow_line() {
     emoji="$(get_field "$dir/WORKFLOW.md" emoji)"
   fi
   label="${emoji:+$emoji }$name"
-  if [ -n "$source" ]; then
+  local when="${3:-}"
+  if [ -n "$source" ] && [ -n "$when" ]; then
+    printf "    %-40s %-12s %s" "$label" "$source" "$when"
+  elif [ -n "$source" ]; then
     printf "    %-40s %s" "$label" "$source"
   else
     printf "    %s" "$label"
@@ -1178,6 +1193,33 @@ $description
   fi
 }
 
+# Print "name|schedule" for every registry entry, one per line.
+_registry_schedules() {
+  python3 -c "
+import sys, json
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    data = []
+for entry in data:
+    if isinstance(entry, dict) and entry.get('name'):
+        print(entry['name'] + '|' + (entry.get('schedule') or ''))
+" <<< "$(_json_read)" 2>/dev/null || true
+}
+
+# Print when an enabled workflow runs: its schedule, or "on-demand".
+# Usage: _schedule_label "<output of _registry_schedules>" <name>
+_schedule_label() {
+  local map="$1" name="$2" line when=""
+  while IFS= read -r line; do
+    if [ "${line%%|*}" = "$name" ]; then
+      when="${line#*|}"
+      break
+    fi
+  done <<< "$map"
+  echo "${when:-on-demand}"
+}
+
 cmd_list() {
   local filter="${1:-all}"
   local name dir found=false
@@ -1189,6 +1231,11 @@ cmd_list() {
   local clawflows_data
   clawflows_data="$(_json_read)"
 
+  # "name|schedule" for every enabled workflow, read once. The registry is
+  # what the scheduler runs from, so it is what the list shows.
+  local sched_map
+  sched_map="$(_registry_schedules)"
+
   # Collect created workflows
   for dir in "$CREATED_DIR"/*/; do
     [ -d "$dir" ] || continue
@@ -1198,7 +1245,7 @@ cmd_list() {
     found=true
 
     if _json_is_enabled "$name"; then
-      enabled_lines+=("$(_workflow_line "$dir" "created")")
+      enabled_lines+=("$(_workflow_line "$dir" "created" "$(_schedule_label "$sched_map" "$name")")")
     else
       available_lines+=("$(_workflow_line "$dir" "created")")
     fi
@@ -1240,7 +1287,7 @@ for e in data:
         fi
 
         if _json_is_enabled "$name"; then
-          enabled_lines+=("$(_workflow_line "$dir" "$agent_label")")
+          enabled_lines+=("$(_workflow_line "$dir" "$agent_label" "$(_schedule_label "$sched_map" "$name")")")
         else
           available_lines+=("$(_workflow_line "$dir" "$agent_label")")
         fi
@@ -1570,10 +1617,11 @@ cmd_update() {
     fi
   fi
 
-  cmd_sync
+  # Refresh AGENTS.md as a new process so the just-pulled code writes the
+  # block, not this older copy that is still in memory.
+  "$0" sync-agent || cmd_sync
 
-  # Move existing installs onto the current scheduler. Run it as a new
-  # process so the just-pulled code does the work, not this older copy.
+  # Move existing installs onto the current scheduler, the same way.
   "$0" setup-scheduler >/dev/null 2>&1 || true
 
   echo ""
@@ -1774,22 +1822,23 @@ data = json.load(sys.stdin)
 for entry in data:
     name = entry.get('name', '')
     path = entry.get('path', '')
-    print(name + '|' + path)
+    print(name + '|' + path + '|' + (entry.get('schedule') or ''))
 " <<< "$(_json_read)" 2>/dev/null)"
 
-  while IFS='|' read -r name path; do
+  while IFS='|' read -r name path when; do
     [ -n "$name" ] || continue
     local wf_file="$CLAWFLOWS_DIR/clawflows/$path/WORKFLOW.md"
     [ -f "$wf_file" ] || continue
 
     local desc
     desc="$(get_field "$wf_file" description)"
-    entries+=("- **$name**: $desc")
+    entries+=("- **$name** (${when:-on-demand}): $desc")
     has_enabled=true
   done <<< "$clawflows_entries"
 
   if $has_enabled; then
     lines+=("### Enabled Workflows")
+    lines+=("Brackets show when each runs on its own (\`on-demand\` = only when asked). For what's enabled or scheduled, trust this list or \`clawflows list\`, not files in the ClawFlows folder.")
     for entry in "${entries[@]}"; do
       lines+=("$entry")
     done
@@ -2530,6 +2579,7 @@ cmd_setup_scheduler() {
     ok)       echo "Scheduler already running" ;;
     created)  echo "Scheduler running (checks every 5 min, no tokens used when nothing is due)" ;;
     upgraded) echo "Scheduler upgraded (checks every 5 min, no tokens used when nothing is due)" ;;
+    repaired) echo "Scheduler repaired — it was pointing at a different copy of clawflows, now runs this one" ;;
     legacy)   echo "Scheduler running in compatibility mode — update OpenClaw for the zero-token scheduler" ;;
     unreachable)
       echo "Could not reach OpenClaw to set up the scheduler (is the Gateway running?)"
@@ -2557,7 +2607,11 @@ cmd_logs() {
   local runs_file="$CLAWFLOWS_DIR/system/runs.jsonl"
 
   if [ ! -f "$runs_file" ]; then
-    echo "No runs yet."
+    if [ -n "$filter_name" ]; then
+      echo "No runs found for '$filter_name'."
+    else
+      echo "No runs yet."
+    fi
     return
   fi
 
@@ -2566,7 +2620,9 @@ import json, sys
 runs_file, filter_name, filter_date = sys.argv[1:4]
 max_entries = 20
 
-with open(runs_file) as f:
+# Agents write these lines by hand, so read them defensively: a bad byte or
+# an oddly shaped line must not take the whole command down.
+with open(runs_file, encoding="utf-8", errors="replace") as f:
     lines = [l for l in f.readlines() if l.strip()]
 
 # Newest first
@@ -2574,11 +2630,13 @@ entries = []
 for line in reversed(lines):
     try:
         e = json.loads(line)
-    except json.JSONDecodeError:
+    except ValueError:
+        continue
+    if not isinstance(e, dict):
         continue
     if filter_name and e.get("workflow") != filter_name:
         continue
-    if filter_date and not e.get("timestamp", "").startswith(filter_date):
+    if filter_date and not str(e.get("timestamp", "")).startswith(filter_date):
         continue
     entries.append(e)
     if len(entries) >= max_entries:
@@ -2598,7 +2656,10 @@ for e in entries:
     slot = e.get("scheduled_time", "")
     slot_str = f" @ {slot}" if slot else ""
     print(f"─── {ts} {wf} [{trigger}{slot_str}] ───")
-    out = e.get("output", "").strip()
+    out = e.get("output", "")
+    if not isinstance(out, str):
+        out = json.dumps(out, ensure_ascii=False)
+    out = out.strip()
     print(out if out else "(no output recorded)")
     print()
 PY

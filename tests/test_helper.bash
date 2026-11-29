@@ -25,10 +25,21 @@ setup_test_environment() {
     export AGENTS_MD="${TEST_TMPDIR}/AGENTS.md"
     export BACKUP_DIR="${TEST_TMPDIR}/backups"
 
+    # Keep tests away from the real machine. Without these a test that forgets
+    # to mock would talk to the real OpenClaw (and register the real scheduler
+    # against this temp folder), read the real ~/.clawflows token, or call the
+    # real clawflows.ai. Tests that need OpenClaw call mock_openclaw.
+    export HOME="${TEST_TMPDIR}/home"
+    mkdir -p "$HOME"
+    export OPENCLAW_CMD=""
+    export CLAWFLOWS_HUB_URL="http://127.0.0.1:9"
+
     # These would normally be set by the CLI, but we set them for testing
     export CREATED_DIR="${CLAWFLOWS_DIR}/clawflows/created"
     export COMMUNITY_DIR="${CLAWFLOWS_DIR}/clawflows/community"
     export CLAWFLOWS_JSON="${CLAWFLOWS_DIR}/clawflows/registry.json"
+    # Older tests call the registry REGISTRY_FILE
+    export REGISTRY_FILE="$CLAWFLOWS_JSON"
 
     # Create directory structure
     mkdir -p "$CREATED_DIR"
@@ -497,13 +508,20 @@ EOF
 # create_test_run creates a run marker file
 # Usage: create_test_run <workflow-name> <date> <time> [log-content]
 create_test_run() {
-    local name="$1" date="$2" time="$3" log="${4:-}"
-    mkdir -p "${CLAWFLOWS_DIR}/system/runs/${date}/${name}"
-    if [ -n "$log" ]; then
-        printf '%s' "$log" > "${CLAWFLOWS_DIR}/system/runs/${date}/${name}/${time}"
-    else
-        touch "${CLAWFLOWS_DIR}/system/runs/${date}/${name}/${time}"
-    fi
+    # Usage: create_test_run <name> <YYYY-MM-DD> <HH:MM> [output] [trigger] [scheduled_time]
+    # Appends one line to system/runs.jsonl, the single run log the CLI reads.
+    local name="$1" date="$2" time="$3" log="${4:-}" trigger="${5:-manual}" slot="${6:-}"
+    mkdir -p "${CLAWFLOWS_DIR}/system"
+    RUN_NAME="$name" RUN_TS="${date}T${time}:00" RUN_LOG="$log" RUN_TRIGGER="$trigger" RUN_SLOT="$slot" \
+    python3 -c '
+import json, os
+entry = {"timestamp": os.environ["RUN_TS"], "workflow": os.environ["RUN_NAME"],
+         "trigger": os.environ["RUN_TRIGGER"]}
+if os.environ["RUN_SLOT"]:
+    entry["scheduled_time"] = os.environ["RUN_SLOT"]
+entry["output"] = os.environ["RUN_LOG"]
+print(json.dumps(entry, ensure_ascii=False))
+' >> "${CLAWFLOWS_DIR}/system/runs.jsonl"
 }
 
 # ============================================================================
@@ -571,7 +589,20 @@ EOF
 #!/bin/bash
 echo "\$*" >> "${log_file}"
 if [[ "\$1" == "cron" && "\$2" == "list" ]]; then
-    echo '{"jobs":[{"id":"job-sched-1","name":"clawflows-scheduler","enabled":true,"payload":{"kind":"command","argv":["sh","-lc","clawflows run-due"]}}],"total":1}'
+    echo '{"jobs":[{"id":"job-sched-1","name":"clawflows-scheduler","enabled":true,"payload":{"kind":"command","argv":["sh","-lc","${CLAWFLOWS_DIR}/system/cli/clawflows run-due"]}}],"total":1}'
+else
+    echo "Mock openclaw: \$*"
+fi
+exit 0
+EOF
+    elif [[ "$behavior" == "cron-stale" ]]; then
+        # A command scheduler that points at another copy of the CLI, e.g. a
+        # deleted install or a test folder
+        cat > "${TEST_TMPDIR}/bin/openclaw" << EOF
+#!/bin/bash
+echo "\$*" >> "${log_file}"
+if [[ "\$1" == "cron" && "\$2" == "list" ]]; then
+    echo '{"jobs":[{"id":"job-stale-1","name":"clawflows-scheduler","enabled":true,"payload":{"kind":"command","argv":["sh","-lc","/var/folders/xx/bats-run-abc/test/31/clawflows/system/cli/clawflows run-due"]}}],"total":1}'
 else
     echo "Mock openclaw: \$*"
 fi
@@ -610,7 +641,7 @@ echo "\$*" >> "${log_file}"
 if [[ "\$1" == "cron" && "\$2" == "list" ]]; then
     python3 -c '
 import json
-jobs = [{"id": "job-sched-1", "name": "clawflows-scheduler", "enabled": True, "payload": {"kind": "command", "argv": ["sh", "-lc", "clawflows run-due"]}}]
+jobs = [{"id": "job-sched-1", "name": "clawflows-scheduler", "enabled": True, "payload": {"kind": "command", "argv": ["sh", "-lc", "${CLAWFLOWS_DIR}/system/cli/clawflows run-due"]}}]
 jobs += [{"id": "j%d" % i, "name": "job %d" % i, "payload": {"message": "x" * 2000}} for i in range(400)]
 print(json.dumps({"jobs": jobs}, indent=2))'
 else
@@ -628,7 +659,7 @@ EOF
 echo "\$*" >> "${log_file}"
 if [[ "\$1" == "cron" && "\$2" == "list" ]]; then
     if [[ "\$*" == *"--all"* && "\$*" == *"--json"* ]]; then
-        echo '{"jobs":[{"id":"job-other","name":"Memory Dreaming","enabled":true},{"id":"job-sched-1","name":"clawflows-scheduler","enabled":false,"payload":{"kind":"command","argv":["sh","-lc","clawflows run-due"]}}],"total":2}'
+        echo '{"jobs":[{"id":"job-other","name":"Memory Dreaming","enabled":true},{"id":"job-sched-1","name":"clawflows-scheduler","enabled":false,"payload":{"kind":"command","argv":["sh","-lc","${CLAWFLOWS_DIR}/system/cli/clawflows run-due"]}}],"total":2}'
     else
         # Plain list hides disabled jobs
         echo "job-other  Memory Dreaming"
