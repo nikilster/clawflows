@@ -192,7 +192,13 @@ if [ -n "$OPENCLAW" ]; then
   # list on OpenClaw versions without --all/--json.
   scheduler_jobs="$("$OPENCLAW" cron list --all --json </dev/null 2>/dev/null \
     || "$OPENCLAW" cron list </dev/null 2>/dev/null || true)"
-  if printf '%s' "$scheduler_jobs" | grep -q "clawflows-scheduler"; then
+  # Matched with `case`, not `| grep -q`: under pipefail, grep exiting early
+  # on a large job list would read as "not found" and add a duplicate.
+  scheduler_found=false
+  case "$scheduler_jobs" in
+    *clawflows-scheduler*) scheduler_found=true ;;
+  esac
+  if $scheduler_found; then
     ok "Scheduler already running"
   else
     info "Setting up auto-scheduler..."

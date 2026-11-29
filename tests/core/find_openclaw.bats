@@ -152,7 +152,7 @@ teardown() {
 }
 
 @test "uninstall: reports when no scheduler cron exists" {
-    mock_openclaw "success"
+    mock_openclaw "cron-json-empty"
     setup_agents_md
 
     run_clawflows uninstall <<< "y"
@@ -175,6 +175,41 @@ teardown() {
     refute_output --partial "Removed scheduler cron"
     assert_output --partial "Could not remove the scheduler cron"
     assert_output --partial "openclaw cron remove <id>"
+}
+
+@test "uninstall: does not claim no scheduler when the job list cannot be read" {
+    # e.g. Gateway not running: every openclaw call fails
+    mock_openclaw "fail"
+    setup_agents_md
+
+    run_clawflows uninstall <<< "y"
+
+    assert_success
+    assert_output --partial "Could not check for the scheduler cron"
+    refute_output --partial "No scheduler cron found"
+    refute_output --partial "Removed scheduler cron"
+}
+
+@test "enable: finds the scheduler in a very large job list" {
+    mock_openclaw "cron-json-large"
+    create_community_workflow "morning-brief" "☀️" "Morning briefing" "7am"
+
+    run_clawflows enable morning-brief
+
+    assert_success
+    run cat "${TEST_TMPDIR}/openclaw.log"
+    refute_output --partial "cron add"
+}
+
+@test "uninstall: removes the scheduler from a very large job list" {
+    mock_openclaw "cron-json-large"
+    setup_agents_md
+
+    run_clawflows uninstall <<< "y"
+
+    assert_success
+    run cat "${TEST_TMPDIR}/openclaw.log"
+    assert_output --partial "cron remove job-sched-1"
 }
 
 @test "enable: does not duplicate a disabled scheduler cron" {

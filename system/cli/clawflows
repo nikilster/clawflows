@@ -48,33 +48,37 @@ _find_openclaw() {
 # ── Scheduler automation helpers ────────────────────────────────────────────
 # OpenClaw's `cron list` hides disabled jobs unless --all is passed, and
 # `cron remove` only accepts a job id (not a name), so look jobs up by name.
-
-# Raw job listing: JSON incl. disabled jobs; falls back to the plain table
-# on OpenClaw versions that don't support --all/--json.
-_scheduler_list() {
-  local oc="$1"
-  "$oc" cron list --all --json </dev/null 2>/dev/null \
-    || "$oc" cron list </dev/null 2>/dev/null \
-    || true
-}
+# Output is captured into variables rather than piped into `grep -q`: with
+# pipefail, grep exiting early on a large job list reads as "not found".
 
 _scheduler_exists() {
-  _scheduler_list "$1" | grep -q "clawflows-scheduler"
+  local oc="$1" jobs
+  jobs="$("$oc" cron list --all --json </dev/null 2>/dev/null \
+    || "$oc" cron list </dev/null 2>/dev/null \
+    || true)"
+  case "$jobs" in
+    *clawflows-scheduler*) return 0 ;;
+  esac
+  return 1
 }
 
-# Print the id of every clawflows-scheduler job, one per line
+# Print the id of every clawflows-scheduler job, one per line.
+# Returns non-zero when the job list could not be read (e.g. Gateway down),
+# so callers can tell "no scheduler" apart from "couldn't check".
 _scheduler_job_ids() {
-  _scheduler_list "$1" | python3 -c '
+  local oc="$1" jobs
+  jobs="$("$oc" cron list --all --json </dev/null 2>/dev/null)" || return 1
+  python3 -c '
 import sys, json
 try:
     data = json.load(sys.stdin)
 except Exception:
-    sys.exit(0)
+    sys.exit(1)
 jobs = data.get("jobs", []) if isinstance(data, dict) else data
 for job in jobs:
     if isinstance(job, dict) and job.get("name") == "clawflows-scheduler" and job.get("id"):
         print(job["id"])
-' 2>/dev/null || true
+' <<< "$jobs" 2>/dev/null
 }
 
 # ── registry.json Helpers ──────────────────────────────────────────────────
@@ -1005,15 +1009,23 @@ cmd_uninstall() {
   local oc
   oc="$(_find_openclaw)"
   if [ -n "$oc" ]; then
-    local job_id found=0 removed=0
-    while read -r job_id; do
-      [ -n "$job_id" ] || continue
-      found=$((found + 1))
-      if "$oc" cron remove "$job_id" </dev/null >/dev/null 2>&1; then
-        removed=$((removed + 1))
-      fi
-    done <<< "$(_scheduler_job_ids "$oc")"
-    if [ "$found" -eq 0 ]; then
+    local job_ids="" job_id listed=false found=0 removed=0
+    if job_ids="$(_scheduler_job_ids "$oc")"; then
+      listed=true
+      while read -r job_id; do
+        [ -n "$job_id" ] || continue
+        found=$((found + 1))
+        if "$oc" cron remove "$job_id" </dev/null >/dev/null 2>&1; then
+          removed=$((removed + 1))
+        fi
+      done <<< "$job_ids"
+    fi
+    if ! $listed; then
+      echo "  ⚠️  Could not check for the scheduler cron (is the OpenClaw Gateway running?)."
+      echo "     If it still exists, remove it manually:"
+      echo "     openclaw cron list --all   # find clawflows-scheduler"
+      echo "     openclaw cron remove <id>"
+    elif [ "$found" -eq 0 ]; then
       echo "  No scheduler cron found (nothing to remove)"
     elif [ "$removed" -eq "$found" ]; then
       echo "  Removed scheduler cron"

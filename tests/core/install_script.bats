@@ -80,3 +80,9 @@ teardown() {
     run grep 'clawflows dashboard' "$INSTALL_SCRIPT"
     assert_failure
 }
+
+@test "install.sh does not pipe the job list into grep -q" {
+    # Under pipefail a large job list makes `| grep -q` report "not found"
+    run grep -E 'grep -q "clawflows-scheduler"' "$INSTALL_SCRIPT"
+    assert_failure
+}
