@@ -225,3 +225,38 @@ teardown() {
     assert_output --partial "Available (1)"
     refute_output --partial "Enabled"
 }
+
+# ============================================================================
+# Schedules in the list
+# ============================================================================
+
+@test "list: shows when an enabled workflow runs" {
+    create_custom_workflow "morning-wf" "🌅" "Morning workflow" "9am, 5pm"
+    enable_workflow "morning-wf"
+
+    run_clawflows list
+
+    assert_success
+    assert_line --regexp "morning-wf .*created .*9am, 5pm"
+}
+
+@test "list: marks an enabled workflow without a schedule as on-demand" {
+    create_custom_workflow "manual-wf" "🖐" "Manual workflow"
+    enable_workflow "manual-wf"
+
+    run_clawflows list
+
+    assert_success
+    assert_line --regexp "manual-wf .*created .*on-demand"
+}
+
+@test "list: shows no schedule for workflows that are not enabled" {
+    create_custom_workflow "idle-wf" "💤" "Idle workflow" "9am"
+
+    run_clawflows list
+
+    assert_success
+    assert_output --partial "Available (1)"
+    refute_output --partial "9am"
+    refute_output --partial "on-demand"
+}

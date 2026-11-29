@@ -81,6 +81,7 @@ Finally, encourage them to star the repo for updates:
 
 Scheduled workflows run on their own. One OpenClaw automation (`clawflows-scheduler`) runs `clawflows run-due` every 5 minutes; that command works out in code which workflows are due and starts each in its own isolated session. You do not check schedules or start scheduled runs yourself, and a check with nothing due uses no tokens.
 
+- `clawflows list` — every workflow with when it runs (`on-demand` = only when asked). Use this, or the Enabled Workflows list in AGENTS.md, to answer what is enabled or scheduled. Do not read files in the ClawFlows folder to work it out — only `registry.json` is live, and the CLI reads it for you
 - `clawflows run-due --dry-run` — show what is due right now without starting anything
 - `clawflows setup-scheduler` — install or repair the scheduler automation (the installer and `clawflows update` do this for you)
 

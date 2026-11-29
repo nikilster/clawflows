@@ -2,6 +2,7 @@
 
 ## Sun, Nov 29
 
+- 🗓️ **Ask "what's scheduled?" and get a straight answer** — `clawflows list` now shows when each enabled workflow runs (or `on-demand`), and the AGENTS.md list shows it too. Your agent is told to answer from those instead of rummaging through the folder and finding a rotten banana 🍌
 - 🧹 **Swept out the old banana peels** — Three leftover `clawflows.json` files from before the registry rename were still sitting in the repo, and an agent mistook one for the real schedule list. They're gone and ignored from now on — `registry.json` is the only list that counts 🍌
 - 🧭 **The scheduler found its way home** — Running the test suite on a machine with a real OpenClaw could quietly point the real scheduler at a throwaway test folder, so runs logged their banana diaries where nobody looked. Tests are now sealed in their own little crate (no real OpenClaw, no real home folder, no real clawflows.ai), and `clawflows setup-scheduler` / `update` / `enable` spot a scheduler aimed at the wrong copy and repair it. `clawflows logs` also stopped slipping on oddly shaped log lines 🍌
 - 🧪 **Every test is green again** — 34 tests were still describing the old world (per-run files, a giant AGENTS.md block, a registry variable that no longer existed). They now check how things actually work, and `clawflows logs <name>` says "No runs found for '<name>'" even before the first run instead of a vague "No runs yet". 287 bananas, zero bruises 🍌

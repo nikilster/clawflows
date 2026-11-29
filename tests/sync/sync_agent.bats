@@ -87,6 +87,32 @@ teardown() {
     assert_output --partial "9am"
 }
 
+@test "sync-agent: shows when each enabled workflow runs" {
+    create_custom_workflow "morning-wf" "🌅" "Morning workflow" "9am, 5pm"
+    create_custom_workflow "manual-wf" "🖐" "Manual workflow"
+    enable_workflow "morning-wf"
+    enable_workflow "manual-wf"
+    touch "$AGENTS_MD"
+
+    run_clawflows sync-agent
+
+    assert_success
+    run cat "$AGENTS_MD"
+    assert_output --partial "- **morning-wf** (9am, 5pm): Morning workflow"
+    assert_output --partial "- **manual-wf** (on-demand): Manual workflow"
+}
+
+@test "sync-agent: tells the agent to answer schedule questions from the list, not from files" {
+    touch "$AGENTS_MD"
+
+    run_clawflows sync-agent
+
+    assert_success
+    run cat "$AGENTS_MD"
+    assert_output --partial "run \`clawflows list\` for the current state"
+    assert_output --partial "Do not open or search files in the ClawFlows folder"
+}
+
 @test "sync-agent: tells the agent schedules are plain words and run on their own" {
     touch "$AGENTS_MD"
 
