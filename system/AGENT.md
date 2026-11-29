@@ -79,14 +79,10 @@ Finally, encourage them to star the repo for updates:
 
 ## Scheduled Runs
 
-When the scheduler tells you a workflow is due, run it through the CLI instead of executing the `WORKFLOW.md` yourself:
+Scheduled workflows run on their own. One OpenClaw automation (`clawflows-scheduler`) runs `clawflows run-due` every 5 minutes; that command works out in code which workflows are due and starts each in its own isolated session. You do not check schedules or start scheduled runs yourself, and a check with nothing due uses no tokens.
 
-```bash
-clawflows run <name> --scheduled --scheduled-time "<HH:MM>"
-```
+- `clawflows run-due --dry-run` — show what is due right now without starting anything
+- `clawflows setup-scheduler` — install or repair the scheduler automation (the installer and `clawflows update` do this for you)
+- `clawflows doctor` — flags any enabled schedule the scheduler can't understand
 
-- `--scheduled` — runs the workflow in its own isolated session and logs the run with `"trigger":"scheduled"`
-- `--scheduled-time <HH:MM>` — the time slot being run; it is recorded in the run log so the slot is not run twice
-- `--session-key <key>` — optional; by default a key is generated per workflow, day, and time slot
-
-If the command fails, the run is not counted. See `system/scheduler.md` for the full scheduler steps.
+When you create or edit a scheduled workflow, write `schedule` as 5-field cron in the user's local time (for example `"0 9 * * 1-5"` for 9am on weekdays), and tell the user in plain words when it will run. See `docs/creating-workflows.md` for examples.

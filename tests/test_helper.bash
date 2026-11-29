@@ -74,7 +74,7 @@ CREATED_DIR="${CREATED_DIR}"
 COMMUNITY_DIR="${COMMUNITY_DIR}"
 CLAWFLOWS_JSON="${CLAWFLOWS_JSON}"
 SUBMISSIONS_DIR="${CLAWFLOWS_DIR}/community-submissions"
-BIN_TARGET="\$HOME/.local/bin/clawflows"
+BIN_TARGET="${TEST_TMPDIR}/local-bin/clawflows"
 
 START_MARKER="<!-- clawflows:start -->"
 END_MARKER="<!-- clawflows:end -->"
@@ -529,7 +529,40 @@ mock_openclaw() {
         cat > "${TEST_TMPDIR}/bin/openclaw" << EOF
 #!/bin/bash
 echo "\$*" >> "${log_file}"
-echo "Mock openclaw: \$*"
+if [[ "\$1" == "cron" && "\$2" == "list" ]]; then
+    echo '{"jobs":[],"total":0}'
+else
+    echo "Mock openclaw: \$*"
+fi
+exit 0
+EOF
+    elif [[ "$behavior" == "no-command-payload" ]]; then
+        # Older OpenClaw: no --command automations, agent-turn jobs only
+        cat > "${TEST_TMPDIR}/bin/openclaw" << EOF
+#!/bin/bash
+echo "\$*" >> "${log_file}"
+if [[ "\$1" == "cron" && "\$2" == "list" ]]; then
+    echo '{"jobs":[],"total":0}'
+elif [[ "\$1" == "cron" && "\$2" == "add" && "\$*" == *"--command"* ]]; then
+    echo "error: unknown option --command" >&2
+    exit 1
+else
+    echo "Mock openclaw: \$*"
+fi
+exit 0
+EOF
+    elif [[ "$behavior" == "run-fails" ]]; then
+        # Scheduler is fine, but agent runs fail
+        cat > "${TEST_TMPDIR}/bin/openclaw" << EOF
+#!/bin/bash
+echo "\$*" >> "${log_file}"
+if [[ "\$1" == "cron" && "\$2" == "list" ]]; then
+    echo '{"jobs":[],"total":0}'
+    exit 0
+elif [[ "\$1" == "gateway" || "\$1" == "agent" ]]; then
+    echo "agent run failed" >&2
+    exit 1
+fi
 exit 0
 EOF
     elif [[ "$behavior" == "cron-exists" ]]; then
@@ -538,7 +571,19 @@ EOF
 #!/bin/bash
 echo "\$*" >> "${log_file}"
 if [[ "\$1" == "cron" && "\$2" == "list" ]]; then
-    echo "clawflows-scheduler  */15 * * * *"
+    echo '{"jobs":[{"id":"job-sched-1","name":"clawflows-scheduler","enabled":true,"payload":{"kind":"command","argv":["sh","-lc","clawflows run-due"]}}],"total":1}'
+else
+    echo "Mock openclaw: \$*"
+fi
+exit 0
+EOF
+    elif [[ "$behavior" == "cron-json-legacy" ]]; then
+        # An install from before the command scheduler: agent-turn job
+        cat > "${TEST_TMPDIR}/bin/openclaw" << EOF
+#!/bin/bash
+echo "\$*" >> "${log_file}"
+if [[ "\$1" == "cron" && "\$2" == "list" ]]; then
+    echo '{"jobs":[{"id":"job-legacy-1","name":"clawflows-scheduler","enabled":true,"payload":{"kind":"agentTurn","message":"Read and execute scheduler.md"}}],"total":1}'
 else
     echo "Mock openclaw: \$*"
 fi
@@ -565,7 +610,7 @@ echo "\$*" >> "${log_file}"
 if [[ "\$1" == "cron" && "\$2" == "list" ]]; then
     python3 -c '
 import json
-jobs = [{"id": "job-sched-1", "name": "clawflows-scheduler", "enabled": True}]
+jobs = [{"id": "job-sched-1", "name": "clawflows-scheduler", "enabled": True, "payload": {"kind": "command", "argv": ["sh", "-lc", "clawflows run-due"]}}]
 jobs += [{"id": "j%d" % i, "name": "job %d" % i, "payload": {"message": "x" * 2000}} for i in range(400)]
 print(json.dumps({"jobs": jobs}, indent=2))'
 else
@@ -583,7 +628,7 @@ EOF
 echo "\$*" >> "${log_file}"
 if [[ "\$1" == "cron" && "\$2" == "list" ]]; then
     if [[ "\$*" == *"--all"* && "\$*" == *"--json"* ]]; then
-        echo '{"jobs":[{"id":"job-other","name":"Memory Dreaming","enabled":true},{"id":"job-sched-1","name":"clawflows-scheduler","enabled":false}],"total":2}'
+        echo '{"jobs":[{"id":"job-other","name":"Memory Dreaming","enabled":true},{"id":"job-sched-1","name":"clawflows-scheduler","enabled":false,"payload":{"kind":"command","argv":["sh","-lc","clawflows run-due"]}}],"total":2}'
     else
         # Plain list hides disabled jobs
         echo "job-other  Memory Dreaming"

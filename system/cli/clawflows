@@ -45,27 +45,407 @@ _find_openclaw() {
   done
 }
 
+# ── Schedule engine ─────────────────────────────────────────────────────────
+# Decides in code (no model call) what a schedule means and what is due.
+# A schedule is either standard 5-field cron ("0 9,13,17 * * *"; several
+# expressions separated by ";") or the simple wording older workflows use
+# ("9am, 5pm", "monday 8am", "1st 9am", "every 15 minutes from 9pm to 7:30am").
+#
+#   _schedule_engine normalize <schedule>      print one cron expression per line
+#   _schedule_engine next <schedule> [now]     print the next fire time
+#   _schedule_engine due <registry> <state> <now|-> <dry:0|1>
+#                                              print "name<TAB>HH:MM" per due workflow
+_schedule_engine() {
+  python3 - "$@" <<'SCHEDULE_PY'
+import json, os, re, sys
+from datetime import datetime, timedelta
+
+DOW = {"sun": 0, "mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5, "sat": 6}
+MONTHS = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+          "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12}
+LOOKBACK_MINUTES = 60
+
+
+class ScheduleError(ValueError):
+    pass
+
+
+# ── cron ──────────────────────────────────────────────────────────────────
+def _num(text, names):
+    if names and text[:3].lower() in names and text.isalpha():
+        return names[text[:3].lower()]
+    if not text.isdigit():
+        raise ScheduleError("bad value '%s'" % text)
+    return int(text)
+
+
+def _field(text, lo, hi, names=None):
+    out = set()
+    for part in text.split(","):
+        step = 1
+        if "/" in part:
+            part, raw = part.split("/", 1)
+            if not raw.isdigit() or int(raw) < 1:
+                raise ScheduleError("bad step '%s'" % raw)
+            step = int(raw)
+            stepped = True
+        else:
+            stepped = False
+        if part == "*":
+            start, end = lo, hi
+        elif "-" in part:
+            x, y = part.split("-", 1)
+            start, end = _num(x, names), _num(y, names)
+        else:
+            start = _num(part, names)
+            end = hi if stepped else start
+        if not (lo <= start <= end <= hi):
+            raise ScheduleError("'%s' is outside %d-%d" % (text, lo, hi))
+        out.update(range(start, end + 1, step))
+    return out
+
+
+def parse_cron(line):
+    parts = line.split()
+    if len(parts) != 5:
+        raise ScheduleError("cron needs 5 fields (minute hour day-of-month month day-of-week), got %d in '%s'" % (len(parts), line))
+    try:
+        dow = _field(parts[4], 0, 7, DOW)
+        if 7 in dow:
+            dow.discard(7)
+            dow.add(0)
+        return {
+            "minute": _field(parts[0], 0, 59),
+            "hour": _field(parts[1], 0, 23),
+            "dom": _field(parts[2], 1, 31),
+            "month": _field(parts[3], 1, 12, MONTHS),
+            "dow": dow,
+            "dom_any": parts[2].startswith("*"),
+            "dow_any": parts[4].startswith("*"),
+        }
+    except ScheduleError as exc:
+        raise ScheduleError("invalid cron '%s': %s" % (line, exc))
+
+
+def day_matches(c, dt):
+    if dt.month not in c["month"]:
+        return False
+    dom_ok = dt.day in c["dom"]
+    dow_ok = ((dt.weekday() + 1) % 7) in c["dow"]
+    if c["dom_any"] and c["dow_any"]:
+        return True
+    if c["dom_any"]:
+        return dow_ok
+    if c["dow_any"]:
+        return dom_ok
+    return dom_ok or dow_ok  # standard cron: either restricted field may match
+
+
+def matches(c, dt):
+    return dt.minute in c["minute"] and dt.hour in c["hour"] and day_matches(c, dt)
+
+
+def looks_like_cron(text):
+    for line in text.split(";"):
+        parts = line.split()
+        if len(parts) != 5:
+            return False
+        if not all(re.match(r"^[\d*/,\-]+$", f) for f in parts[:3]):
+            return False
+    return True
+
+
+# ── simple wording ────────────────────────────────────────────────────────
+DAY_WORDS = {
+    "monday": [1], "mon": [1], "mondays": [1],
+    "tuesday": [2], "tue": [2], "tues": [2], "tuesdays": [2],
+    "wednesday": [3], "wed": [3], "wednesdays": [3],
+    "thursday": [4], "thu": [4], "thurs": [4], "thursdays": [4],
+    "friday": [5], "fri": [5], "fridays": [5],
+    "saturday": [6], "sat": [6], "saturdays": [6],
+    "sunday": [0], "sun": [0], "sundays": [0],
+    "weekdays": [1, 2, 3, 4, 5], "weekday": [1, 2, 3, 4, 5],
+    "weekends": [0, 6], "weekend": [0, 6],
+}
+FILLER = {"at", "on", "every", "each", "daily", "day", "everyday", "the", "and"}
+TIME_RE = re.compile(r"^(\d{1,2})(?::(\d{2}))?(am|pm)?$")
+
+
+def parse_time(token):
+    if token == "noon":
+        return 12, 0
+    if token == "midnight":
+        return 0, 0
+    m = TIME_RE.match(token)
+    if not m:
+        return None
+    hour, minute, half = int(m.group(1)), int(m.group(2) or 0), m.group(3)
+    if half:
+        if not 1 <= hour <= 12:
+            return None
+        hour = hour % 12 + (12 if half == "pm" else 0)
+    elif m.group(2) is None:
+        return None  # a bare "9" is ambiguous; require am/pm or HH:MM
+    if hour > 23 or minute > 59:
+        return None
+    return hour, minute
+
+
+def _lines_from_times(times, dom="*", dow="*"):
+    """times: set of (hour, minute) -> compact cron lines."""
+    by_hour = {}
+    for hour, minute in times:
+        by_hour.setdefault(hour, set()).add(minute)
+    groups = {}
+    for hour, minutes in by_hour.items():
+        groups.setdefault(tuple(sorted(minutes)), []).append(hour)
+    lines = []
+    for minutes, hours in sorted(groups.items(), key=lambda kv: min(kv[1])):
+        lines.append("%s %s %s * %s" % (
+            ",".join(map(str, minutes)), ",".join(map(str, sorted(hours))), dom, dow))
+    return lines
+
+
+def parse_interval(text):
+    m = re.match(r"^(?:every\s+(\d+\s+)?(minutes?|mins?|hours?|hrs?)|(hourly))"
+                 r"(?:\s+(?:from|between)\s+(\S+)\s+(?:to|and|until)\s+(\S+))?$", text)
+    if not m:
+        return None
+    if m.group(3):
+        step = 60
+    else:
+        count = int(m.group(1) or 1)
+        step = count * (60 if m.group(2).startswith("h") else 1)
+    if step < 1:
+        raise ScheduleError("interval must be at least 1 minute")
+    if m.group(4) is None:
+        if step < 60:
+            if 60 % step:
+                raise ScheduleError("'every %d minutes' does not divide an hour evenly; write it as cron" % step)
+            return ["*/%d * * * *" % step if step > 1 else "* * * * *"]
+        if step % 60:
+            raise ScheduleError("write uneven intervals as cron")
+        hours = step // 60
+        return ["0 * * * *" if hours == 1 else "0 */%d * * *" % hours]
+    start, end = parse_time(m.group(4)), parse_time(m.group(5))
+    if not start or not end:
+        raise ScheduleError("could not read the time window in '%s'" % text)
+    begin = start[0] * 60 + start[1]
+    finish = end[0] * 60 + end[1]
+    if finish <= begin:
+        finish += 24 * 60  # window crosses midnight
+    times = set()
+    t = begin
+    while t <= finish:
+        times.add(((t // 60) % 24, t % 60))
+        t += step
+    return _lines_from_times(times)
+
+
+def parse_wording(text):
+    interval = parse_interval(text)
+    if interval is not None:
+        return interval
+    groups = {}  # (dom, dow) -> set of (hour, minute)
+    days, dom = None, None
+    pending_days, pending_dom = [], None
+    for item in text.split(","):
+        item = re.sub(r"(\d)\s+(am|pm)\b", r"\1\2", item.strip())
+        time = None
+        for token in item.split():
+            if token in FILLER:
+                continue
+            if token in DAY_WORDS:
+                pending_days.extend(DAY_WORDS[token])
+                continue
+            ordinal = re.match(r"^(\d{1,2})(st|nd|rd|th)$", token)
+            if ordinal:
+                pending_dom = int(ordinal.group(1))
+                if not 1 <= pending_dom <= 31:
+                    raise ScheduleError("day of month '%s' is out of range" % token)
+                continue
+            parsed = parse_time(token)
+            if parsed is None or time is not None:
+                raise ScheduleError("could not understand '%s'" % token)
+            time = parsed
+        if time is None:
+            if not pending_days and pending_dom is None:
+                raise ScheduleError("no time found in '%s'" % item.strip())
+            continue  # "monday, wednesday 9am": days carry to the next time
+        if pending_days or pending_dom is not None:
+            days, dom = sorted(set(pending_days)) or None, pending_dom
+            pending_days, pending_dom = [], None
+        key = (str(dom) if dom else "*", ",".join(map(str, days)) if days else "*")
+        groups.setdefault(key, set()).add(time)
+    if pending_days or pending_dom is not None:
+        raise ScheduleError("a day was given without a time")
+    if not groups:
+        raise ScheduleError("no time found")
+    lines = []
+    for (dom_text, dow_text), times in groups.items():
+        lines.extend(_lines_from_times(times, dom_text, dow_text))
+    return lines
+
+
+def normalize(raw):
+    """Return a list of cron expressions; [] means on-demand."""
+    text = (raw or "").strip()
+    text = re.sub(r"\s+#.*$", "", text).strip().strip("\"'").strip()
+    if not text or text.lower() in ("manual", "none", "on-demand", "on demand"):
+        return []
+    if looks_like_cron(text):
+        lines = [" ".join(line.split()) for line in text.split(";") if line.strip()]
+        for line in lines:
+            parse_cron(line)
+        return lines
+    lines = parse_wording(text.lower())
+    for line in lines:
+        parse_cron(line)
+    return lines
+
+
+def next_fire(crons, now):
+    start = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    best = None
+    for c in crons:
+        day = start.replace(hour=0, minute=0)
+        for _ in range(366 * 5):
+            if day_matches(c, day):
+                found = None
+                for hour in sorted(c["hour"]):
+                    for minute in sorted(c["minute"]):
+                        candidate = day.replace(hour=hour, minute=minute)
+                        if candidate >= start:
+                            found = candidate
+                            break
+                    if found:
+                        break
+                if found:
+                    if best is None or found < best:
+                        best = found
+                    break
+            day += timedelta(days=1)
+    return best
+
+
+def read_now(text):
+    if not text or text == "-":
+        return datetime.now().replace(second=0, microsecond=0)
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M"):
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            pass
+    raise ScheduleError("--now must look like 'YYYY-MM-DD HH:MM'")
+
+
+def cmd_due(registry_path, state_path, now_text, dry):
+    now = read_now(now_text)
+    try:
+        with open(registry_path, encoding="utf-8") as fh:
+            registry = json.load(fh)
+    except FileNotFoundError:
+        registry = []
+    state = {}
+    try:
+        with open(state_path, encoding="utf-8") as fh:
+            state = json.load(fh)
+    except (FileNotFoundError, ValueError):
+        state = {}
+    fired = state.get("fired") if isinstance(state.get("fired"), dict) else {}
+
+    # Look at every minute since the last check so a late or skipped tick
+    # doesn't drop a slot, but never further back than LOOKBACK_MINUTES.
+    floor = now - timedelta(minutes=LOOKBACK_MINUTES)
+    start = now - timedelta(minutes=1)
+    try:
+        last = datetime.strptime(state.get("last_check", ""), "%Y-%m-%dT%H:%M")
+        if last < now:
+            start = max(last, floor)
+    except ValueError:
+        pass
+
+    names = set()
+    for entry in registry:
+        name = entry.get("name") or ""
+        names.add(name)
+        try:
+            crons = [parse_cron(line) for line in normalize(entry.get("schedule"))]
+        except ScheduleError as exc:
+            sys.stderr.write("warning: skipping %s: %s\n" % (name, exc))
+            continue
+        if not crons:
+            continue
+        t = now
+        while t > start:
+            if any(matches(c, t) for c in crons):
+                slot = t.strftime("%Y-%m-%dT%H:%M")
+                if fired.get(name) != slot:
+                    fired[name] = slot
+                    print("%s\t%s" % (name, t.strftime("%H:%M")))
+                break
+            t -= timedelta(minutes=1)
+
+    if dry != "1":
+        state = {"last_check": now.strftime("%Y-%m-%dT%H:%M"),
+                 "fired": dict((k, v) for k, v in fired.items() if k in names)}
+        tmp = state_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, indent=2)
+        os.replace(tmp, state_path)
+
+
+def main(argv):
+    action = argv[0] if argv else ""
+    try:
+        if action == "normalize":
+            for line in normalize(argv[1] if len(argv) > 1 else ""):
+                print(line)
+        elif action == "next":
+            lines = normalize(argv[1] if len(argv) > 1 else "")
+            if lines:
+                when = next_fire([parse_cron(l) for l in lines], read_now(argv[2] if len(argv) > 2 else "-"))
+                if when:
+                    print(when.strftime("%a %Y-%m-%d %H:%M"))
+        elif action == "due":
+            cmd_due(argv[1], argv[2], argv[3] if len(argv) > 3 else "-", argv[4] if len(argv) > 4 else "0")
+        else:
+            raise ScheduleError("unknown action '%s'" % action)
+    except ScheduleError as exc:
+        sys.stderr.write("%s\n" % exc)
+        return 1
+    return 0
+
+
+sys.exit(main(sys.argv[1:]))
+SCHEDULE_PY
+}
+
+# Validate a schedule; dies with guidance when it can't be understood.
+_require_valid_schedule() {
+  local schedule="$1" err
+  [ -n "$schedule" ] || return 0
+  if ! err="$(_schedule_engine normalize "$schedule" 2>&1 >/dev/null)"; then
+    die "can't understand schedule \"$schedule\": $err
+Use 5-field cron in local time, e.g. \"0 9 * * *\" (9am daily), \"0 9,17 * * 1-5\" (9am and 5pm on weekdays), \"*/15 * * * *\" (every 15 minutes). Separate several expressions with \";\"."
+  fi
+}
+
 # ── Scheduler automation helpers ────────────────────────────────────────────
-# OpenClaw's `cron list` hides disabled jobs unless --all is passed, and
-# `cron remove` only accepts a job id (not a name), so look jobs up by name.
+# One OpenClaw automation, "clawflows-scheduler", runs `clawflows run-due`
+# as a command payload: no model call, so a tick with nothing due costs
+# zero tokens. OpenClaw's `cron list` hides disabled jobs unless --all is
+# passed, and `cron remove` only accepts a job id, so look jobs up by name.
 # Output is captured into variables rather than piped into `grep -q`: with
 # pipefail, grep exiting early on a large job list reads as "not found".
 
-_scheduler_exists() {
-  local oc="$1" jobs
-  jobs="$("$oc" cron list --all --json </dev/null 2>/dev/null \
-    || "$oc" cron list </dev/null 2>/dev/null \
-    || true)"
-  case "$jobs" in
-    *clawflows-scheduler*) return 0 ;;
-  esac
-  return 1
-}
+SCHEDULER_TICK="*/5 * * * *"
 
-# Print the id of every clawflows-scheduler job, one per line.
-# Returns non-zero when the job list could not be read (e.g. Gateway down),
-# so callers can tell "no scheduler" apart from "couldn't check".
-_scheduler_job_ids() {
+# Print "<id> <kind>" for every clawflows-scheduler job, one per line.
+# kind is "command" for the zero-token run-due job, "legacy" for the old
+# agent-turn job. Returns non-zero when the job list could not be read
+# (e.g. Gateway down), so callers can tell "none" apart from "couldn't check".
+_scheduler_jobs() {
   local oc="$1" jobs
   jobs="$("$oc" cron list --all --json </dev/null 2>/dev/null)" || return 1
   python3 -c '
@@ -76,9 +456,82 @@ except Exception:
     sys.exit(1)
 jobs = data.get("jobs", []) if isinstance(data, dict) else data
 for job in jobs:
-    if isinstance(job, dict) and job.get("name") == "clawflows-scheduler" and job.get("id"):
-        print(job["id"])
+    if not (isinstance(job, dict) and job.get("name") == "clawflows-scheduler" and job.get("id")):
+        continue
+    payload = job.get("payload") or {}
+    argv = " ".join(str(a) for a in (payload.get("argv") or []))
+    kind = "command" if payload.get("kind") == "command" and "run-due" in argv else "legacy"
+    print(job["id"], kind)
 ' <<< "$jobs" 2>/dev/null
+}
+
+# Print the id of every clawflows-scheduler job, one per line.
+_scheduler_job_ids() {
+  local jobs
+  jobs="$(_scheduler_jobs "$1")" || return 1
+  local id kind
+  while read -r id kind; do
+    [ -n "$id" ] && echo "$id"
+  done <<< "$jobs"
+  return 0
+}
+
+# Make sure exactly the zero-token scheduler exists, replacing the old
+# agent-turn scheduler if present. Prints one status word:
+#   ok | created | upgraded | legacy | unreachable | failed
+_ensure_scheduler() {
+  local oc="$1" jobs id kind has_command=false legacy_ids=""
+  if ! jobs="$(_scheduler_jobs "$oc")"; then
+    echo "unreachable"
+    return 1
+  fi
+  while read -r id kind; do
+    [ -n "$id" ] || continue
+    if [ "$kind" = "command" ]; then
+      has_command=true
+    else
+      legacy_ids="$legacy_ids $id"
+    fi
+  done <<< "$jobs"
+
+  if $has_command; then
+    for id in $legacy_ids; do
+      "$oc" cron remove "$id" </dev/null >/dev/null 2>&1 || true
+    done
+    echo "ok"
+    return 0
+  fi
+
+  local cli="$CLAWFLOWS_DIR/system/cli/clawflows"
+  if "$oc" cron add \
+      --name "clawflows-scheduler" \
+      --cron "$SCHEDULER_TICK" \
+      --command "'$cli' run-due" \
+      --no-deliver </dev/null >/dev/null 2>&1; then
+    for id in $legacy_ids; do
+      "$oc" cron remove "$id" </dev/null >/dev/null 2>&1 || true
+    done
+    if [ -n "$legacy_ids" ]; then echo "upgraded"; else echo "created"; fi
+    return 0
+  fi
+
+  # Older OpenClaw has no command payloads: keep (or add) an agent-turn job.
+  # scheduler.md tells that agent to just run `clawflows run-due`.
+  if [ -n "$legacy_ids" ]; then
+    echo "legacy"
+    return 0
+  fi
+  if "$oc" cron add \
+      --name "clawflows-scheduler" \
+      --cron "*/15 * * * *" \
+      --session isolated \
+      --message "Read and execute $CLAWFLOWS_DIR/system/scheduler.md" \
+      --no-deliver </dev/null >/dev/null 2>&1; then
+    echo "legacy"
+    return 0
+  fi
+  echo "failed"
+  return 1
 }
 
 # ── registry.json Helpers ──────────────────────────────────────────────────
@@ -181,7 +634,8 @@ cmd_help() {
 
   printf "\n${H}▶️  Running${R}\n"
   printf "  ${CMD}run ${M}<name>${R}           Run a workflow now (invokes your agent)\n"
-  printf "  ${CMD}run ${M}<name>${R} --scheduled --scheduled-time ${M}<HH:MM>${R}  Run a due scheduled slot (for the scheduler)\n"
+  printf "  ${CMD}run-due${R}              Run every scheduled workflow that is due (what the scheduler calls)\n"
+  printf "  ${CMD}run-due --dry-run${R}    Show what is due without starting anything\n"
   printf "  ${CMD}logs ${M}[name] [date]${R}   Show recent run logs\n"
 
   printf "\n${H}🔧 Managing${R}\n"
@@ -212,6 +666,7 @@ cmd_help() {
   printf "\n${H}🔄 Maintenance${R}\n"
   printf "  ${CMD}update${R}               Update clawflows to the latest version\n"
   printf "  ${CMD}sync-agent${R}           Refresh your agent's workflow list in AGENTS.md\n"
+  printf "  ${CMD}setup-scheduler${R}      Install or repair the scheduler automation in OpenClaw\n"
   printf "  ${CMD}doctor${R}               Check for workflow issues (missing files, duplicates)\n"
   printf "  ${CMD}uninstall${R}            Remove clawflows and clean up\n"
 
@@ -340,6 +795,7 @@ _create_from_json() {
     public|private|hidden|no-sync) ;;
     *) visibility="public" ;;
   esac
+  _require_valid_schedule "$schedule"
 
   # Decode JSON escape sequences (e.g. \n from textarea input)
   description="$(printf '%s' "$description" | awk '{gsub(/\\n/,"\n")}1')"
@@ -464,10 +920,12 @@ cmd_create() {
   # 4. Schedule
   echo ""
   echo "  When should it run?"
-  echo "    Examples: \"9am\", \"9am, 5pm\", \"8am, 12pm, 4pm, 8pm\""
+  echo "    Examples: \"9am\", \"9am, 5pm\", \"monday 8am\", \"every 30 minutes\""
+  echo "    Or cron:  \"0 9 * * 1-5\" (9am on weekdays)"
   echo "    Leave blank for on-demand only"
   printf "  Schedule: "
   read -r schedule
+  _require_valid_schedule "$schedule"
 
   # 5. Visibility
   echo ""
@@ -705,6 +1163,7 @@ cmd_enable() {
   emoji="$(get_field "$wf_file" emoji)"
   desc="$(get_field "$wf_file" description)"
   schedule="$(get_field "$wf_file" schedule)"
+  _require_valid_schedule "$schedule"
 
   # Determine source and relative path
   case "$source_dir" in
@@ -755,23 +1214,21 @@ cmd_enable() {
     echo "  $desc"
   fi
   if [ -n "$schedule" ]; then
-    echo "  Runs daily at $schedule"
+    echo "  Schedule: $schedule"
+    local next_run
+    next_run="$(_schedule_engine next "$schedule" 2>/dev/null || true)"
+    [ -n "$next_run" ] && echo "  Next run: $next_run"
   else
     echo "  On-demand — run anytime with: clawflows run $name"
   fi
   echo ""
 
-  # If this workflow has a schedule, ensure the scheduler cron is set up
+  # If this workflow has a schedule, ensure the scheduler automation is set up
   if [ -n "$schedule" ]; then
     local oc
     oc="$(_find_openclaw)"
-    if [ -n "$oc" ] && ! _scheduler_exists "$oc"; then
-      "$oc" cron add \
-        --name "clawflows-scheduler" \
-        --cron "*/15 * * * *" \
-        --session isolated \
-        --message "Read and execute $CLAWFLOWS_DIR/system/scheduler.md" \
-        --no-deliver </dev/null >/dev/null 2>&1 || true
+    if [ -n "$oc" ]; then
+      _ensure_scheduler "$oc" >/dev/null 2>&1 || true
     fi
   fi
 
@@ -969,6 +1426,11 @@ cmd_update() {
   fi
 
   cmd_sync
+
+  # Move existing installs onto the current scheduler. Run it as a new
+  # process so the just-pulled code does the work, not this older copy.
+  "$0" setup-scheduler >/dev/null 2>&1 || true
+
   echo ""
   echo "IMPORTANT: Re-read your AGENTS.md file now to pick up any new instructions or workflows."
 }
@@ -1097,6 +1559,22 @@ for n in names:
     # Not an issue, just informational — orphaned means available but not enabled
   done
 
+  # Check every enabled schedule can be understood by the scheduler
+  local sched_lines sched_name sched_text sched_err
+  sched_lines="$(python3 -c "
+import sys, json
+for entry in json.load(sys.stdin):
+    if entry.get('schedule'):
+        print(entry.get('name', '') + '|' + entry['schedule'])
+" <<< "$(_json_read)" 2>/dev/null || true)"
+  while IFS='|' read -r sched_name sched_text; do
+    [ -n "$sched_name" ] || continue
+    if ! sched_err="$(_schedule_engine normalize "$sched_text" 2>&1 >/dev/null)"; then
+      echo "  ❌ $sched_name: schedule \"$sched_text\" can't be understood ($sched_err) — it will never run"
+      issues=$((issues + 1))
+    fi
+  done <<< "$sched_lines"
+
   if [ "$issues" -eq 0 ]; then
     echo "  ✅ All workflows look healthy!"
     echo "     All registry.json entries point to valid files."
@@ -1139,8 +1617,10 @@ _build_block() {
   lines+=("1. Match the user's request to a workflow in the Enabled Workflows list below")
   lines+=("2. Run \`clawflows run <name> --input \"<the user's message>\"\` — always pass the user's original message text as --input so the workflow has context")
   lines+=("")
-  lines+=("### Running a Scheduled Workflow")
-  lines+=("When the scheduler says a workflow is due, run \`clawflows run <name> --scheduled --scheduled-time \"<HH:MM>\"\`. It runs the workflow in its own isolated session and logs the run with \`trigger: scheduled\`. Add \`--session-key <key>\` only if you need a specific session; one is generated per workflow, day, and time slot by default.")
+  lines+=("### Scheduled Workflows")
+  lines+=("Scheduled workflows run on their own: one scheduler automation calls \`clawflows run-due\` every few minutes, and code (not you) works out what is due. You never need to check schedules or start scheduled runs yourself. \`clawflows run-due --dry-run\` shows what is due right now.")
+  lines+=("")
+  lines+=("When you create or edit a workflow that should run on a schedule, write \`schedule\` as standard 5-field cron in the user's local time — translate what they said (\"weekday mornings\") yourself. Examples: \`0 9 * * *\` (9am daily), \`0 9,17 * * 1-5\` (9am and 5pm on weekdays), \`*/15 * * * *\` (every 15 minutes), \`0 9 1 * *\` (9am on the 1st). Separate several expressions with \`;\`. Then tell the user in plain words when it will run.")
   lines+=("")
   lines+=("### After Enabling or Creating a Workflow")
   lines+=("Read the WORKFLOW.md and check what services it references (\`**X skill**\` patterns like \`**email skill**\`, \`**calendar skill**\`). For each:")
@@ -1836,6 +2316,108 @@ PY
     echo "    Run $name"
     echo ""
   fi
+}
+
+# ── Scheduler ────────────────────────────────────────────────────────────────
+
+# Run every scheduled workflow that is due. This is what the single
+# clawflows-scheduler automation calls on each tick. Working out what is due
+# is plain code, so a tick with nothing due makes no model call at all.
+cmd_run_due() {
+  local dry=0 wait=false now="-"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --dry-run) dry=1; shift ;;
+      --wait) wait=true; shift ;;
+      --now) shift; now="${1:-}"; shift ;;
+      *) shift ;;
+    esac
+  done
+
+  local state_file="$CLAWFLOWS_DIR/system/scheduler-state.json"
+  local log_file="$CLAWFLOWS_DIR/system/scheduler.log"
+  mkdir -p "$CLAWFLOWS_DIR/system"
+
+  local due
+  due="$(_schedule_engine due "$CLAWFLOWS_JSON" "$state_file" "$now" "$dry")" \
+    || die "could not work out which workflows are due"
+
+  if [ -z "$due" ]; then
+    echo "Nothing due."
+    return 0
+  fi
+
+  if [ "$dry" = "1" ]; then
+    echo "Due now (dry run, nothing started):"
+    local name slot
+    while IFS="$(printf '\t')" read -r name slot; do
+      [ -n "$name" ] && echo "  $name ($slot)"
+    done <<< "$due"
+    return 0
+  fi
+
+  [ -n "$(_find_openclaw)" ] || die "openclaw not found — cannot run scheduled workflows"
+
+  # Keep the log from growing without bound
+  if [ -f "$log_file" ] && [ "$(wc -c < "$log_file" | tr -d ' ')" -gt 1000000 ]; then
+    tail -c 200000 "$log_file" > "$log_file.tmp" && mv "$log_file.tmp" "$log_file"
+  fi
+
+  local name slot
+  while IFS="$(printf '\t')" read -r name slot; do
+    [ -n "$name" ] || continue
+    echo "Starting $name ($slot)"
+    if $wait; then
+      "$0" run-slot "$name" "$slot" </dev/null >> "$log_file" 2>&1 || true
+    else
+      # Detach so a long workflow can't hold up the scheduler tick, and so
+      # workflows due at the same time run side by side.
+      python3 -c '
+import subprocess, sys
+log = open(sys.argv[1], "ab")
+subprocess.Popen(sys.argv[2:], stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+' "$log_file" "$0" run-slot "$name" "$slot" </dev/null
+    fi
+  done <<< "$due"
+}
+
+# Run one scheduled slot and make sure a failure still leaves a log line.
+# Internal: called by run-due.
+cmd_run_slot() {
+  local name="$1" slot="$2"
+  validate_workflow_name "$name"
+  echo "=== $(date '+%Y-%m-%d %H:%M:%S') $name ($slot)"
+  if ( cmd_run "$name" --scheduled --scheduled-time "$slot" --input "Scheduled workflow $name is due for the $slot slot." ); then
+    return 0
+  fi
+  echo "run failed: $name ($slot)"
+  local runs_file="$CLAWFLOWS_DIR/system/runs.jsonl"
+  printf '{"timestamp":"%s","workflow":"%s","trigger":"scheduled","scheduled_time":"%s","output":"Blocked: clawflows run failed before the workflow completed."}\n' \
+    "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$name" "$slot" >> "$runs_file"
+  return 1
+}
+
+# Install or repair the single scheduler automation in OpenClaw.
+cmd_setup_scheduler() {
+  local oc
+  oc="$(_find_openclaw)"
+  [ -n "$oc" ] || { echo "openclaw not found — skipping scheduler"; return 1; }
+  local status
+  status="$(_ensure_scheduler "$oc")" || true
+  case "$status" in
+    ok)       echo "Scheduler already running" ;;
+    created)  echo "Scheduler running (checks every 5 min, no tokens used when nothing is due)" ;;
+    upgraded) echo "Scheduler upgraded (checks every 5 min, no tokens used when nothing is due)" ;;
+    legacy)   echo "Scheduler running in compatibility mode — update OpenClaw for the zero-token scheduler" ;;
+    unreachable)
+      echo "Could not reach OpenClaw to set up the scheduler (is the Gateway running?)"
+      echo "It will be retried when you enable a scheduled workflow, or run: clawflows setup-scheduler"
+      return 1 ;;
+    *)
+      echo "Could not set up the scheduler (is the OpenClaw Gateway running and a model configured?)"
+      echo "It will be retried when you enable a scheduled workflow, or run: clawflows setup-scheduler"
+      return 1 ;;
+  esac
 }
 
 cmd_count_run() {
@@ -2676,6 +3258,9 @@ case "$1" in
   update)    cmd_update ;;
   uninstall) cmd_uninstall ;;
   sync-agent) cmd_sync ;;
+  run-due)   shift; cmd_run_due "$@" ;;
+  run-slot)  [ $# -ge 3 ] || die "usage: clawflows run-slot <name> <HH:MM>"; cmd_run_slot "$2" "$3" ;;
+  setup-scheduler) cmd_setup_scheduler ;;
   doctor)    cmd_doctor ;;
   explore)   cmd_web_explore "${2:-}" ;;
   install)   [ $# -ge 2 ] || die "usage: clawflows install <url>"; cmd_web_install "$2" ;;

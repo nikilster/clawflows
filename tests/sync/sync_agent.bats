@@ -87,16 +87,17 @@ teardown() {
     assert_output --partial "9am"
 }
 
-@test "sync-agent: documents scheduled run flags" {
+@test "sync-agent: tells the agent schedules are cron and run on their own" {
     touch "$AGENTS_MD"
 
     run_clawflows sync-agent
 
     assert_success
     run cat "$AGENTS_MD"
-    assert_output --partial "### Running a Scheduled Workflow"
-    assert_output --partial "--scheduled --scheduled-time"
-    assert_output --partial "--session-key"
+    assert_output --partial "### Scheduled Workflows"
+    assert_output --partial "clawflows run-due"
+    assert_output --partial "5-field cron"
+    assert_output --partial "0 9 * * *"
 }
 
 @test "sync-agent: with broken registry entries skips them" {

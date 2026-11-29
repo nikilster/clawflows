@@ -35,7 +35,7 @@ clawflows create --from-json '{
   "name": "remind-to-stretch",
   "emoji": "🧘",
   "summary": "Stretch reminders during work hours",
-  "schedule": "9am, 11am, 1pm, 3pm, 5pm",
+  "schedule": "0 9,11,13,15,17 * * *",
   "description": "Send me a friendly reminder to stretch and take a quick break from the desk."
 }'
 ```
@@ -49,7 +49,7 @@ This command creates the workflow, **auto-enables it**, and syncs AGENTS.md. You
 | `name` | Yes | `remind-to-stretch` (you pick this — lowercase, hyphenated) | Must start with letter/number, only letters/numbers/dashes/underscores, no dots, max 64 chars |
 | `emoji` | No | `🧘` (you pick this — default: 🔧) | Any valid emoji |
 | `summary` | Yes | One-line description | Free text |
-| `schedule` | No | `"9am"` or `"9am, 5pm"` — omit for on-demand | Cron or time format |
+| `schedule` | No | `"0 9 * * *"` (9am daily) — omit for on-demand | 5-field cron in local time (simple times like `"9am, 5pm"` also accepted). See [The `schedule` Field](#the-schedule-field) |
 | `description` | Yes | What the workflow should do | Free text |
 | `visibility` | No | `"public"` (default), `"private"`, `"hidden"`, or `"no-sync"` | See [Visibility](#visibility) section |
 
@@ -177,17 +177,27 @@ description: Bedtime automation — turns off all lights, thermostats, and music
 
 ### The `schedule` Field
 
-Set when the workflow runs automatically. Use simple times like `"7am"` or multiple times like `"9am, 1pm, 5pm"`:
+Set when the workflow runs automatically. **Write it as standard 5-field cron** in the user's local time (`minute hour day-of-month month day-of-week`). If the user says "weekday mornings", you translate that to cron when you create the workflow — the scheduler reads the schedule with plain code, not a model, so it has to be exact.
 
 ```yaml
-schedule: "7am"                    # Once daily
-schedule: "9am, 1pm, 5pm"          # Three times daily
-schedule: "8am, 6pm"               # Twice daily
+schedule: "0 9 * * *"              # 9am every day
+schedule: "0 9,13,17 * * *"        # 9am, 1pm and 5pm every day
+schedule: "30 7 * * 1-5"           # 7:30am on weekdays
+schedule: "0 8 * * 1"              # 8am every Monday
+schedule: "0 9 1 * *"              # 9am on the 1st of each month
+schedule: "*/15 * * * *"           # every 15 minutes
+schedule: "0 10 * * *; 30 16 * * *"  # 10am and 4:30pm (use ; between expressions)
 ```
 
-Times are in 12-hour format with am/pm. No days — scheduled workflows run daily at the specified times.
+The simple wording older workflows use still works and is converted to cron for you: `"7am"`, `"9am, 1pm, 5pm"`, `"monday 8am"`, `"1st 9am"`, `"every 30 minutes"`, `"every 15 minutes from 9pm to 7:30am"`. Anything else (like `"morning"`) is rejected when the workflow is created or enabled, with a message asking for cron.
+
+After creating a scheduled workflow, tell the user in plain words when it will run — `clawflows enable` and `clawflows create` print the next run time so you can check your translation.
 
 Omit the `schedule` field for on-demand workflows that only run when triggered manually.
+
+#### How scheduled workflows run
+
+One OpenClaw automation, `clawflows-scheduler`, runs `clawflows run-due` every 5 minutes. That command works out in code which workflows are due and starts each one in its own isolated agent session. When nothing is due it makes no model call, so it uses no tokens. `clawflows run-due --dry-run` shows what is due right now, and `clawflows setup-scheduler` installs or repairs the automation.
 
 ## Visibility
 

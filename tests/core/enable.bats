@@ -33,7 +33,8 @@ teardown() {
     assert_success
     assert_output --partial "🧪 test-workflow enabled"
     assert_output --partial "A test workflow"
-    assert_output --partial "Runs daily at 9am"
+    assert_output --partial "Schedule: 9am"
+    assert_output --partial "Next run: "
 }
 
 @test "enable: shows on-demand hint for unscheduled workflow" {
