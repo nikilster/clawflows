@@ -544,6 +544,62 @@ else
 fi
 exit 0
 EOF
+    elif [[ "$behavior" == "cron-json-empty" ]]; then
+        # Job list readable, but no scheduler in it
+        cat > "${TEST_TMPDIR}/bin/openclaw" << EOF
+#!/bin/bash
+echo "\$*" >> "${log_file}"
+if [[ "\$1" == "cron" && "\$2" == "list" ]]; then
+    echo '{"jobs":[{"id":"job-other","name":"Memory Dreaming","enabled":true}],"total":1}'
+else
+    echo "Mock openclaw: \$*"
+fi
+exit 0
+EOF
+    elif [[ "$behavior" == "cron-json-large" ]]; then
+        # Scheduler listed first in a job list far larger than a pipe buffer.
+        # Piping this into `grep -q` under pipefail gives a false "not found".
+        cat > "${TEST_TMPDIR}/bin/openclaw" << EOF
+#!/bin/bash
+echo "\$*" >> "${log_file}"
+if [[ "\$1" == "cron" && "\$2" == "list" ]]; then
+    python3 -c '
+import json
+jobs = [{"id": "job-sched-1", "name": "clawflows-scheduler", "enabled": True}]
+jobs += [{"id": "j%d" % i, "name": "job %d" % i, "payload": {"message": "x" * 2000}} for i in range(400)]
+print(json.dumps({"jobs": jobs}, indent=2))'
+else
+    echo "Mock openclaw: \$*"
+fi
+exit 0
+EOF
+    elif [[ "$behavior" == "cron-json" || "$behavior" == "cron-json-remove-fails" ]]; then
+        # Simulates current OpenClaw: `cron list --all --json` returns jobs with
+        # ids (including a disabled scheduler), `cron remove` needs a job id.
+        local remove_exit=0
+        [[ "$behavior" == "cron-json-remove-fails" ]] && remove_exit=1
+        cat > "${TEST_TMPDIR}/bin/openclaw" << EOF
+#!/bin/bash
+echo "\$*" >> "${log_file}"
+if [[ "\$1" == "cron" && "\$2" == "list" ]]; then
+    if [[ "\$*" == *"--all"* && "\$*" == *"--json"* ]]; then
+        echo '{"jobs":[{"id":"job-other","name":"Memory Dreaming","enabled":true},{"id":"job-sched-1","name":"clawflows-scheduler","enabled":false}],"total":2}'
+    else
+        # Plain list hides disabled jobs
+        echo "job-other  Memory Dreaming"
+    fi
+elif [[ "\$1" == "cron" && "\$2" == "remove" ]]; then
+    # Real OpenClaw rejects --name; it only accepts a job id
+    if [[ "\$3" == --* ]]; then
+        echo 'OpenClaw does not recognize option "--name".' >&2
+        exit 1
+    fi
+    exit ${remove_exit}
+else
+    echo "Mock openclaw: \$*"
+fi
+exit 0
+EOF
     else
         cat > "${TEST_TMPDIR}/bin/openclaw" << EOF
 #!/bin/bash

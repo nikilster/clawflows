@@ -75,7 +75,7 @@ Do NOT write vague summaries like "ran workflow" or "checked email". Say what wa
 
 If any workflows ran, briefly summarize what was executed.
 
-If nothing was due, respond with `HEARTBEAT_OK`.
+If nothing was due, reply with exactly `NO_REPLY` as your entire final answer (OpenClaw's "stay quiet" signal for scheduled runs).
 
 ## Notes
 

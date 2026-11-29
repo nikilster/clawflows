@@ -2,6 +2,9 @@
 
 ## Sat, Nov 28
 
+- 🦞 **Road-tested on OpenClaw 2026.11** — Ran the whole install → enable → run → uninstall loop against a real gateway. `clawflows uninstall` now actually removes the scheduler (by job id — `--name` was never a thing, oops!), tells you the truth when it can't reach the gateway, and the scheduler check sees disabled jobs and giant job lists so you never get two schedulers fighting over one banana 🍌
+- 🛠️ **Installer finishes what it starts** — The installer was quietly bailing halfway when the scheduler couldn't be added or when it called web `sync` while logged out. Now it warns and keeps going, syncs AGENTS.md with `sync-agent`, and stops pointing at the long-gone `dashboard` command 🍌
+- 🤫 **Scheduler speaks OpenClaw's quiet language** — When nothing is due, the scheduler now answers `NO_REPLY` instead of `HEARTBEAT_OK`, and web sync reports your real OpenClaw version instead of a commit hash in parentheses 🍌
 - ⏰ **Scheduled runs get their own room** — `clawflows run <name> --scheduled --scheduled-time "<HH:MM>"` now runs each due workflow in its own lightweight, isolated session (one per workflow, day, and time slot) and logs it as `trigger: scheduled`. The scheduler just calls the CLI instead of doing everything itself — every banana gets its own peel! Failed runs no longer bump the run count either 🍌
 
 ## Sat, Mar 28
