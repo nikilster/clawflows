@@ -105,21 +105,50 @@ def _field(text, lo, hi, names=None):
     return out
 
 
+def _dom_field(text):
+    """Day-of-month field; 'L' means the last day of the month."""
+    parts = text.split(",")
+    last = "L" in parts
+    rest = [p for p in parts if p != "L"]
+    return (_field(",".join(rest), 1, 31) if rest else set()), last
+
+
+def _dow_field(text):
+    """Day-of-week field; 'd#n' is the nth weekday of the month, 'dL' the last."""
+    plain, nth, last = [], [], []
+    for part in text.split(","):
+        m = re.match(r"^(\w+)#([1-5])$", part)
+        if m:
+            nth.append((_num(m.group(1), DOW) % 7, int(m.group(2))))
+            continue
+        m = re.match(r"^(\w+?)L$", part)
+        if m:
+            last.append(_num(m.group(1), DOW) % 7)
+            continue
+        plain.append(part)
+    days = _field(",".join(plain), 0, 7, DOW) if plain else set()
+    if 7 in days:
+        days.discard(7)
+        days.add(0)
+    for day, _n in nth:
+        if not 0 <= day <= 6:
+            raise ScheduleError("bad weekday in '%s'" % text)
+    return days, nth, last
+
+
 def parse_cron(line):
     parts = line.split()
     if len(parts) != 5:
         raise ScheduleError("cron needs 5 fields (minute hour day-of-month month day-of-week), got %d in '%s'" % (len(parts), line))
     try:
-        dow = _field(parts[4], 0, 7, DOW)
-        if 7 in dow:
-            dow.discard(7)
-            dow.add(0)
+        dom, dom_last = _dom_field(parts[2])
+        dow, dow_nth, dow_last = _dow_field(parts[4])
         return {
             "minute": _field(parts[0], 0, 59),
             "hour": _field(parts[1], 0, 23),
-            "dom": _field(parts[2], 1, 31),
+            "dom": dom, "dom_last": dom_last,
             "month": _field(parts[3], 1, 12, MONTHS),
-            "dow": dow,
+            "dow": dow, "dow_nth": dow_nth, "dow_last": dow_last,
             "dom_any": parts[2].startswith("*"),
             "dow_any": parts[4].startswith("*"),
         }
@@ -127,11 +156,20 @@ def parse_cron(line):
         raise ScheduleError("invalid cron '%s': %s" % (line, exc))
 
 
+def _month_length(dt):
+    nxt = (dt.replace(day=28) + timedelta(days=4)).replace(day=1)
+    return (nxt - timedelta(days=1)).day
+
+
 def day_matches(c, dt):
     if dt.month not in c["month"]:
         return False
-    dom_ok = dt.day in c["dom"]
-    dow_ok = ((dt.weekday() + 1) % 7) in c["dow"]
+    length = _month_length(dt)
+    weekday = (dt.weekday() + 1) % 7
+    dom_ok = dt.day in c["dom"] or (c["dom_last"] and dt.day == length)
+    dow_ok = (weekday in c["dow"]
+              or any(weekday == d and (dt.day - 1) // 7 + 1 == n for d, n in c["dow_nth"])
+              or any(weekday == d and dt.day + 7 > length for d in c["dow_last"]))
     if c["dom_any"] and c["dow_any"]:
         return True
     if c["dom_any"]:
@@ -150,25 +188,52 @@ def looks_like_cron(text):
         parts = line.split()
         if len(parts) != 5:
             return False
-        if not all(re.match(r"^[\d*/,\-]+$", f) for f in parts[:3]):
+        if not all(re.match(r"^[\d*/,\-]+$", f) for f in parts[:2]):
+            return False
+        if not re.match(r"^[\d*/,\-L]+$", parts[2]):
             return False
     return True
 
 
 # ── simple wording ────────────────────────────────────────────────────────
-DAY_WORDS = {
-    "monday": [1], "mon": [1], "mondays": [1],
-    "tuesday": [2], "tue": [2], "tues": [2], "tuesdays": [2],
-    "wednesday": [3], "wed": [3], "wednesdays": [3],
-    "thursday": [4], "thu": [4], "thurs": [4], "thursdays": [4],
-    "friday": [5], "fri": [5], "fridays": [5],
-    "saturday": [6], "sat": [6], "saturdays": [6],
-    "sunday": [0], "sun": [0], "sundays": [0],
-    "weekdays": [1, 2, 3, 4, 5], "weekday": [1, 2, 3, 4, 5],
-    "weekends": [0, 6], "weekend": [0, 6],
-}
-FILLER = {"at", "on", "every", "each", "daily", "day", "everyday", "the", "and"}
+# Plain-English schedules, read with fixed rules (never a model). Examples:
+#   9am, 5pm                              weekdays at 9am and 5pm
+#   monday to friday 8:30am               every monday and thursday at 6pm
+#   every 30 minutes on weekdays          every hour from 9am to 5pm
+#   1st and 15th at 9am                   first monday of the month at 10am
+#   last friday of the month at 5pm       last day of the month at 6pm
+#   january 1st at 9am                    every day in december at 8am
+DAY_NAMES = [
+    ("sun", ("sunday", "sundays", "sun")),
+    ("mon", ("monday", "mondays", "mon")),
+    ("tue", ("tuesday", "tuesdays", "tue", "tues")),
+    ("wed", ("wednesday", "wednesdays", "wed")),
+    ("thu", ("thursday", "thursdays", "thu", "thur", "thurs")),
+    ("fri", ("friday", "fridays", "fri")),
+    ("sat", ("saturday", "saturdays", "sat")),
+]
+DAY_WORDS = {}
+for _index, (_key, _names) in enumerate(DAY_NAMES):
+    for _name in _names:
+        DAY_WORDS[_name] = [_index]
+DAY_WORDS.update({"weekdays": [1, 2, 3, 4, 5], "weekday": [1, 2, 3, 4, 5],
+                  "weekends": [0, 6], "weekend": [0, 6]})
+SINGLE_DAYS = dict((name, days[0]) for name, days in DAY_WORDS.items() if len(days) == 1)
+MONTH_WORDS = {}
+for _i, _full in enumerate(["january", "february", "march", "april", "may", "june", "july",
+                            "august", "september", "october", "november", "december"]):
+    MONTH_WORDS[_full] = _i + 1
+    MONTH_WORDS[_full[:3]] = _i + 1
+MONTH_WORDS["sept"] = 9
+ORDINAL_WORDS = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5}
+FILLER = {"at", "on", "every", "each", "daily", "day", "days", "everyday", "the", "of", "in",
+          "month", "months", "week", "weeks", "year"}
 TIME_RE = re.compile(r"^(\d{1,2})(?::(\d{2}))?(am|pm)?$")
+_DAY_ALT = "|".join(sorted(SINGLE_DAYS, key=len, reverse=True))
+DAY_RANGE_RE = re.compile(r"\b(%s)\s*(?:-|to|through|thru)\s*(%s)\b" % (_DAY_ALT, _DAY_ALT))
+INTERVAL_RE = re.compile(
+    r"^(?:every\s+(?:(\d+)\s+|(other)\s+|(half)\s+(?:an?\s+)?)?(minutes?|mins?|hours?|hrs?)|(hourly))"
+    r"(?:\s+from\s+(\S+)\s+(?:to|until|till)\s+(\S+))?$")
 
 
 def parse_time(token):
@@ -191,7 +256,7 @@ def parse_time(token):
     return hour, minute
 
 
-def _lines_from_times(times, dom="*", dow="*"):
+def _lines_from_times(times, dom="*", dow="*", month="*"):
     """times: set of (hour, minute) -> compact cron lines."""
     by_hour = {}
     for hour, minute in times:
@@ -201,33 +266,62 @@ def _lines_from_times(times, dom="*", dow="*"):
         groups.setdefault(tuple(sorted(minutes)), []).append(hour)
     lines = []
     for minutes, hours in sorted(groups.items(), key=lambda kv: min(kv[1])):
-        lines.append("%s %s %s * %s" % (
-            ",".join(map(str, minutes)), ",".join(map(str, sorted(hours))), dom, dow))
+        lines.append("%s %s %s %s %s" % (
+            ",".join(map(str, minutes)), ",".join(map(str, sorted(hours))), dom, month, dow))
     return lines
 
 
+def _expand_day_ranges(text):
+    def expand(m):
+        start, end = SINGLE_DAYS[m.group(1)], SINGLE_DAYS[m.group(2)]
+        days, day = [], start
+        while True:
+            days.append(DAY_NAMES[day][0])
+            if day == end:
+                break
+            day = (day + 1) % 7
+        return " ".join(days)
+    return DAY_RANGE_RE.sub(expand, text)
+
+
 def parse_interval(text):
-    m = re.match(r"^(?:every\s+(\d+\s+)?(minutes?|mins?|hours?|hrs?)|(hourly))"
-                 r"(?:\s+(?:from|between)\s+(\S+)\s+(?:to|and|until)\s+(\S+))?$", text)
-    if not m:
+    """'every 30 minutes [from 9am to 5pm] [on weekdays]' -> cron lines, or None."""
+    if not re.match(r"^(every\s+((\d+|other|half)\s+)?(an?\s+)?(minutes?|mins?|hours?|hrs?)|hourly)\b", text):
         return None
-    if m.group(3):
+    text = re.sub(r"\bbetween\s+(\S+)\s+and\s+(\S+)", r"from \1 to \2", text)
+    days, kept = [], []
+    for token in text.replace(",", " ").split():
+        if token in DAY_WORDS:
+            days.extend(DAY_WORDS[token])
+        elif token in ("on", "and", "&") and (days or kept[-1:] != ["from"]):
+            continue
+        else:
+            kept.append(token)
+    m = INTERVAL_RE.match(" ".join(kept))
+    if not m:
+        raise ScheduleError("could not understand the interval '%s'" % text)
+    unit_minutes = 60 if (m.group(5) or m.group(4).startswith("h")) else 1
+    if m.group(5):
         step = 60
+    elif m.group(3):
+        if unit_minutes != 60:
+            raise ScheduleError("'half' only works with hours")
+        step = 30
     else:
-        count = int(m.group(1) or 1)
-        step = count * (60 if m.group(2).startswith("h") else 1)
+        step = (2 if m.group(2) else int(m.group(1) or 1)) * unit_minutes
     if step < 1:
         raise ScheduleError("interval must be at least 1 minute")
-    if m.group(4) is None:
+    dow = ",".join(map(str, sorted(set(days)))) if days else "*"
+    if m.group(6) is None:
         if step < 60:
             if 60 % step:
-                raise ScheduleError("'every %d minutes' does not divide an hour evenly; write it as cron" % step)
-            return ["*/%d * * * *" % step if step > 1 else "* * * * *"]
-        if step % 60:
-            raise ScheduleError("write uneven intervals as cron")
+                raise ScheduleError("'every %d minutes' does not divide an hour evenly; add a window (from 9am to 5pm) or use cron" % step)
+            return ["%s * * * %s" % ("*/%d" % step if step > 1 else "*", dow)]
+        if step % 60 or 24 % (step // 60):
+            raise ScheduleError("that interval does not divide a day evenly; add a window (from 9am to 5pm) or use cron")
         hours = step // 60
-        return ["0 * * * *" if hours == 1 else "0 */%d * * *" % hours]
-    start, end = parse_time(m.group(4)), parse_time(m.group(5))
+        return ["0 %s * * %s" % ("*" if hours == 1 else "*/%d" % hours, dow)]
+    start, end = parse_time(m.group(6)), parse_time(m.group(7))
     if not start or not end:
         raise ScheduleError("could not read the time window in '%s'" % text)
     begin = start[0] * 60 + start[1]
@@ -239,51 +333,102 @@ def parse_interval(text):
     while t <= finish:
         times.add(((t // 60) % 24, t % 60))
         t += step
-    return _lines_from_times(times)
+    return _lines_from_times(times, "*", dow)
+
+
+def _empty_spec():
+    return {"days": [], "nth": [], "doms": [], "last_dom": False, "months": []}
+
+
+def _spec_given(spec):
+    return bool(spec["days"] or spec["nth"] or spec["doms"] or spec["last_dom"] or spec["months"])
+
+
+def _spec_fields(spec):
+    has_dow = bool(spec["days"] or spec["nth"])
+    has_dom = bool(spec["doms"] or spec["last_dom"])
+    if has_dow and has_dom:
+        raise ScheduleError("give either weekdays or days of the month, not both")
+    dow = ",".join([str(d) for d in sorted(set(spec["days"]))] + spec["nth"]) or "*"
+    dom = ",".join([str(d) for d in sorted(set(spec["doms"]))] + (["L"] if spec["last_dom"] else [])) or "*"
+    month = ",".join(str(m) for m in sorted(set(spec["months"]))) or "*"
+    return dom, dow, month
 
 
 def parse_wording(text):
+    text = _expand_day_ranges(text)
     interval = parse_interval(text)
     if interval is not None:
         return interval
-    groups = {}  # (dom, dow) -> set of (hour, minute)
-    days, dom = None, None
-    pending_days, pending_dom = [], None
+    cadence = set(re.findall(r"\b(weekly|monthly|yearly|annually)\b", text))
+    text = re.sub(r"\b(weekly|monthly|yearly|annually)\b", " ", text)
+    text = re.sub(r"\s+(?:and|&)\s+", " , ", text)
+
+    groups = {}            # (dom, dow, month) -> set of (hour, minute)
+    spec = _empty_spec()   # the days that apply to the current time
+    pending = _empty_spec()
     for item in text.split(","):
         item = re.sub(r"(\d)\s+(am|pm)\b", r"\1\2", item.strip())
+        tokens = item.split()
         time = None
-        for token in item.split():
+        i = 0
+        while i < len(tokens):
+            token = tokens[i]
+            i += 1
+            numeric = re.match(r"^(\d{1,2})(st|nd|rd|th)$", token)
+            if token in ORDINAL_WORDS or token == "last" or numeric:
+                nth = "L" if token == "last" else (ORDINAL_WORDS.get(token) or int(numeric.group(1)))
+                nxt = tokens[i] if i < len(tokens) else ""
+                if nxt in SINGLE_DAYS:            # "first monday", "last friday"
+                    if nth != "L" and not 1 <= nth <= 5:
+                        raise ScheduleError("there is no %s %s in a month" % (token, nxt))
+                    pending["nth"].append("%d%s" % (SINGLE_DAYS[nxt], "L" if nth == "L" else "#%d" % nth))
+                    i += 1
+                elif nth == "L":
+                    if nxt not in ("day", "weekday"):
+                        raise ScheduleError("'last' needs a day, e.g. 'last friday of the month' or 'last day of the month'")
+                    if nxt == "weekday":
+                        raise ScheduleError("'last weekday' is not supported; name the day, e.g. 'last friday of the month'")
+                    pending["last_dom"] = True
+                    i += 1
+                else:
+                    if not 1 <= nth <= 31:
+                        raise ScheduleError("day of month '%s' is out of range" % token)
+                    pending["doms"].append(nth)
+                continue
             if token in FILLER:
                 continue
             if token in DAY_WORDS:
-                pending_days.extend(DAY_WORDS[token])
+                pending["days"].extend(DAY_WORDS[token])
                 continue
-            ordinal = re.match(r"^(\d{1,2})(st|nd|rd|th)$", token)
-            if ordinal:
-                pending_dom = int(ordinal.group(1))
-                if not 1 <= pending_dom <= 31:
-                    raise ScheduleError("day of month '%s' is out of range" % token)
+            if token in MONTH_WORDS:
+                pending["months"].append(MONTH_WORDS[token])
                 continue
             parsed = parse_time(token)
             if parsed is None or time is not None:
                 raise ScheduleError("could not understand '%s'" % token)
             time = parsed
         if time is None:
-            if not pending_days and pending_dom is None:
+            if not _spec_given(pending):
                 raise ScheduleError("no time found in '%s'" % item.strip())
             continue  # "monday, wednesday 9am": days carry to the next time
-        if pending_days or pending_dom is not None:
-            days, dom = sorted(set(pending_days)) or None, pending_dom
-            pending_days, pending_dom = [], None
-        key = (str(dom) if dom else "*", ",".join(map(str, days)) if days else "*")
-        groups.setdefault(key, set()).add(time)
-    if pending_days or pending_dom is not None:
+        if _spec_given(pending):
+            spec, pending = pending, _empty_spec()
+        groups.setdefault(_spec_fields(spec), set()).add(time)
+    if _spec_given(pending):
         raise ScheduleError("a day was given without a time")
     if not groups:
         raise ScheduleError("no time found")
+    for dom, dow, month in groups:
+        if "weekly" in cadence and dow == "*":
+            raise ScheduleError("'weekly' needs a day, e.g. 'weekly on monday at 9am'")
+        if "monthly" in cadence and dom == "*" and "#" not in dow and "L" not in dow:
+            raise ScheduleError("'monthly' needs a day, e.g. 'monthly on the 1st at 9am'")
+        if cadence & set(["yearly", "annually"]) and (month == "*" or dom == "*"):
+            raise ScheduleError("'yearly' needs a date, e.g. 'yearly on january 1st at 9am'")
     lines = []
-    for (dom_text, dow_text), times in groups.items():
-        lines.extend(_lines_from_times(times, dom_text, dow_text))
+    for (dom, dow, month), times in groups.items():
+        lines.extend(_lines_from_times(times, dom, dow, month))
     return lines
 
 
@@ -427,7 +572,7 @@ _require_valid_schedule() {
   [ -n "$schedule" ] || return 0
   if ! err="$(_schedule_engine normalize "$schedule" 2>&1 >/dev/null)"; then
     die "can't understand schedule \"$schedule\": $err
-Use 5-field cron in local time, e.g. \"0 9 * * *\" (9am daily), \"0 9,17 * * 1-5\" (9am and 5pm on weekdays), \"*/15 * * * *\" (every 15 minutes). Separate several expressions with \";\"."
+Write it plainly, e.g. \"9am, 5pm\", \"weekdays at 8:30am\", \"every 30 minutes\", \"first monday of the month at 10am\". Vague words like \"morning\" need an exact time. For anything else use 5-field cron, e.g. \"0 9 1 1,4,7,10 *\"."
   fi
 }
 
@@ -920,8 +1065,8 @@ cmd_create() {
   # 4. Schedule
   echo ""
   echo "  When should it run?"
-  echo "    Examples: \"9am\", \"9am, 5pm\", \"monday 8am\", \"every 30 minutes\""
-  echo "    Or cron:  \"0 9 * * 1-5\" (9am on weekdays)"
+  echo "    Examples: \"9am\", \"weekdays at 9am and 5pm\", \"every 30 minutes\","
+  echo "              \"first monday of the month at 10am\""
   echo "    Leave blank for on-demand only"
   printf "  Schedule: "
   read -r schedule
@@ -1620,7 +1765,7 @@ _build_block() {
   lines+=("### Scheduled Workflows")
   lines+=("Scheduled workflows run on their own: one scheduler automation calls \`clawflows run-due\` every few minutes, and code (not you) works out what is due. You never need to check schedules or start scheduled runs yourself. \`clawflows run-due --dry-run\` shows what is due right now.")
   lines+=("")
-  lines+=("When you create or edit a workflow that should run on a schedule, write \`schedule\` as standard 5-field cron in the user's local time — translate what they said (\"weekday mornings\") yourself. Examples: \`0 9 * * *\` (9am daily), \`0 9,17 * * 1-5\` (9am and 5pm on weekdays), \`*/15 * * * *\` (every 15 minutes), \`0 9 1 * *\` (9am on the 1st). Separate several expressions with \`;\`. Then tell the user in plain words when it will run.")
+  lines+=("When you create or edit a workflow that should run on a schedule, write \`schedule\` in plain words with exact times, in the user's local time. Code reads it with fixed rules, so turn vague requests (\"mornings\") into a specific time yourself. Examples: \`9am, 5pm\` · \`weekdays at 8:30am\` · \`every monday and thursday at 6pm\` · \`every 30 minutes on weekdays\` · \`every hour from 9am to 5pm\` · \`1st and 15th at 9am\` · \`first monday of the month at 10am\` · \`last day of the month at 6pm\`. Only if the schedule can't be said that way, use 5-field cron (e.g. \`0 9 1 1,4,7,10 *\`). \`clawflows create\` and \`clawflows enable\` reject anything unreadable and print the next run time — check it, then tell the user when it will run.")
   lines+=("")
   lines+=("### After Enabling or Creating a Workflow")
   lines+=("Read the WORKFLOW.md and check what services it references (\`**X skill**\` patterns like \`**email skill**\`, \`**calendar skill**\`). For each:")

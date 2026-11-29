@@ -85,4 +85,4 @@ Scheduled workflows run on their own. One OpenClaw automation (`clawflows-schedu
 - `clawflows setup-scheduler` — install or repair the scheduler automation (the installer and `clawflows update` do this for you)
 - `clawflows doctor` — flags any enabled schedule the scheduler can't understand
 
-When you create or edit a scheduled workflow, write `schedule` as 5-field cron in the user's local time (for example `"0 9 * * 1-5"` for 9am on weekdays), and tell the user in plain words when it will run. See `docs/creating-workflows.md` for examples.
+When you create or edit a scheduled workflow, write `schedule` in plain words with exact times in the user's local time — for example `"weekdays at 9am"`, `"every 30 minutes"`, `"first monday of the month at 10am"`. Code reads it with fixed rules, so turn vague requests like "mornings" into a specific time yourself. Use 5-field cron only for a schedule the plain wording can't express. Then tell the user when it will run. See `docs/creating-workflows.md` for everything the wording accepts.

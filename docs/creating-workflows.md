@@ -35,7 +35,7 @@ clawflows create --from-json '{
   "name": "remind-to-stretch",
   "emoji": "🧘",
   "summary": "Stretch reminders during work hours",
-  "schedule": "0 9,11,13,15,17 * * *",
+  "schedule": "9am, 11am, 1pm, 3pm, 5pm",
   "description": "Send me a friendly reminder to stretch and take a quick break from the desk."
 }'
 ```
@@ -49,7 +49,7 @@ This command creates the workflow, **auto-enables it**, and syncs AGENTS.md. You
 | `name` | Yes | `remind-to-stretch` (you pick this — lowercase, hyphenated) | Must start with letter/number, only letters/numbers/dashes/underscores, no dots, max 64 chars |
 | `emoji` | No | `🧘` (you pick this — default: 🔧) | Any valid emoji |
 | `summary` | Yes | One-line description | Free text |
-| `schedule` | No | `"0 9 * * *"` (9am daily) — omit for on-demand | 5-field cron in local time (simple times like `"9am, 5pm"` also accepted). See [The `schedule` Field](#the-schedule-field) |
+| `schedule` | No | `"weekdays at 9am"` — omit for on-demand | Plain words with exact times (cron also accepted). See [The `schedule` Field](#the-schedule-field) |
 | `description` | Yes | What the workflow should do | Free text |
 | `visibility` | No | `"public"` (default), `"private"`, `"hidden"`, or `"no-sync"` | See [Visibility](#visibility) section |
 
@@ -177,21 +177,53 @@ description: Bedtime automation — turns off all lights, thermostats, and music
 
 ### The `schedule` Field
 
-Set when the workflow runs automatically. **Write it as standard 5-field cron** in the user's local time (`minute hour day-of-month month day-of-week`). If the user says "weekday mornings", you translate that to cron when you create the workflow — the scheduler reads the schedule with plain code, not a model, so it has to be exact.
+Set when the workflow runs automatically. **Write it in plain words with exact times**, in the user's local time. The scheduler reads it with fixed rules in code (not a model), so it has to be specific: if the user says "mornings", you pick the time and write `8am`.
 
 ```yaml
-schedule: "0 9 * * *"              # 9am every day
-schedule: "0 9,13,17 * * *"        # 9am, 1pm and 5pm every day
-schedule: "30 7 * * 1-5"           # 7:30am on weekdays
-schedule: "0 8 * * 1"              # 8am every Monday
-schedule: "0 9 1 * *"              # 9am on the 1st of each month
-schedule: "*/15 * * * *"           # every 15 minutes
-schedule: "0 10 * * *; 30 16 * * *"  # 10am and 4:30pm (use ; between expressions)
+schedule: "9am"                                  # every day at 9am
+schedule: "9am, 1pm, 5pm"                        # three times a day
+schedule: "weekdays at 8:30am"                   # Monday to Friday
+schedule: "every monday and thursday at 6pm"     # certain days
+schedule: "monday to friday at 9am and 5pm"      # day range, two times
+schedule: "every 30 minutes"                     # interval
+schedule: "every 30 minutes on weekdays"         # interval on certain days
+schedule: "every hour from 9am to 5pm"           # interval inside a window
+schedule: "every 15 minutes from 9pm to 7:30am"  # window can cross midnight
+schedule: "1st and 15th at 9am"                  # days of the month
+schedule: "first monday of the month at 10am"    # nth weekday
+schedule: "last friday of the month at 5pm"      # last weekday
+schedule: "last day of the month at 6pm"         # month end
+schedule: "january 1st at 9am"                   # once a year
 ```
 
-The simple wording older workflows use still works and is converted to cron for you: `"7am"`, `"9am, 1pm, 5pm"`, `"monday 8am"`, `"1st 9am"`, `"every 30 minutes"`, `"every 15 minutes from 9pm to 7:30am"`. Anything else (like `"morning"`) is rejected when the workflow is created or enabled, with a message asking for cron.
+What it understands:
 
-After creating a scheduled workflow, tell the user in plain words when it will run — `clawflows enable` and `clawflows create` print the next run time so you can check your translation.
+| Part | Accepted |
+|------|----------|
+| Times | `9am`, `7:30pm`, `17:00`, `noon`, `midnight` — separate several with commas or `and` |
+| Days | `monday`…`sunday` (or `mon`…`sun`), `weekdays`, `weekends`, ranges like `monday to friday` or `mon-fri` |
+| Intervals | `every N minutes`, `every N hours`, `every other hour`, `every half hour`, `hourly`, optionally `from 9am to 5pm` and/or `on weekdays` |
+| Days of the month | `1st`, `15th`, `last day of the month` |
+| Nth weekday | `first`/`second`/`third`/`fourth`/`last` + a day, e.g. `first monday of the month` |
+| Months | `january`…`december` (or `jan`…`dec`), e.g. `every day in december at 8am` |
+
+Words like `at`, `on`, `every`, `the`, `of the month`, `daily`, `weekly`, `monthly` are fine to include.
+
+What it rejects (the workflow won't be created or enabled, and you get a message):
+
+- Vague times: `morning`, `evening`, `twice a day`, a bare `9` — give an exact time
+- `every 2 weeks` / every other week — not supported
+- An interval that doesn't divide evenly with no window, e.g. `every 7 minutes` — add `from … to …`
+- A weekday and a day of the month together, e.g. `monday the 1st`
+
+**Cron as a fallback.** If a schedule can't be said in those words, use standard 5-field cron in local time (`minute hour day-of-month month day-of-week`), with `;` between several expressions:
+
+```yaml
+schedule: "0 9 1 1,4,7,10 *"         # 9am on the first day of each quarter
+schedule: "0 10 * * *; 30 16 * * *"  # two expressions
+```
+
+After creating a scheduled workflow, tell the user in plain words when it will run — `clawflows enable` and `clawflows create` print the next run time so you can check it.
 
 Omit the `schedule` field for on-demand workflows that only run when triggered manually.
 

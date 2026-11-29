@@ -2,6 +2,8 @@
 
 ## Sun, Nov 29
 
+- 💬 **Schedules in plain words** — Say it how you'd say it: `weekdays at 9am and 5pm`, `every 30 minutes on weekdays`, `monday to friday at 8:30am`, `first monday of the month at 10am`, `last day of the month at 6pm`, `january 1st at 9am`. Your agent now writes schedules this way too, so you can actually read them. Cron is still there for the truly weird ones, and vague stuff like "morning" gets a polite "which banana o'clock exactly?" 🍌
+
 - ⏰ **The scheduler went on a token diet** — The scheduler used to wake a whole agent every 15 minutes just to ask "anything due?". Now one tiny automation runs `clawflows run-due`, plain code checks the clock, and the agent only wakes up when a workflow actually needs to run. Zero tokens when nothing's due — more bananas for the things that matter! 🍌
 - 🗓️ **Schedules speak cron now** — Write `schedule` as cron (`"0 9 * * 1-5"` = 9am on weekdays) and your agent translates "weekday mornings" for you when it creates the workflow. Old favourites like `"9am, 5pm"` and `"monday 8am"` still work, days and all. `clawflows enable` shows the next run time, `clawflows run-due --dry-run` shows what's due, and `clawflows doctor` points out any schedule the scheduler can't read 🍌
 
