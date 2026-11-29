@@ -163,15 +163,38 @@ for e in data:
     [[ "$reg_path" == *"created"* ]]
 }
 
-@test "run: creates run file in system/runs" {
+@test "run: counts a successful run in the registry" {
     create_community_workflow "test-workflow" "🧪" "Test workflow"
     enable_workflow "test-workflow"
+    mock_openclaw "success"
 
     run_clawflows run test-workflow
-
     assert_success
-    # Check that a run file was created
-    local today
-    today="$(date +%Y-%m-%d)"
-    [ -d "${CLAWFLOWS_DIR}/system/runs/$today/test-workflow" ]
+    run_clawflows run test-workflow
+    assert_success
+
+    run python3 -c "
+import json
+for e in json.load(open('${REGISTRY_FILE}')):
+    if e.get('name') == 'test-workflow':
+        print(e.get('run_count', 0))
+"
+    assert_output "2"
+}
+
+@test "run: a failed run is not counted" {
+    create_community_workflow "test-workflow" "🧪" "Test workflow"
+    enable_workflow "test-workflow"
+    mock_openclaw "run-fails"
+
+    run_clawflows run test-workflow
+    assert_failure
+
+    run python3 -c "
+import json
+for e in json.load(open('${REGISTRY_FILE}')):
+    if e.get('name') == 'test-workflow':
+        print(e.get('run_count', 0))
+"
+    assert_output "0"
 }
