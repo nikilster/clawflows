@@ -43,13 +43,11 @@ teardown() {
     assert_output --partial '</dev/null'
 }
 
-@test "openclaw cron commands redirect stdin to /dev/null" {
-    # Both cron list and cron add should protect stdin
-    run grep -c '</dev/null' "$INSTALL_SCRIPT"
+@test "scheduler setup redirects stdin to /dev/null" {
+    # setup-scheduler calls openclaw, which must not eat the piped script
+    run grep 'setup-scheduler' "$INSTALL_SCRIPT"
     assert_success
-    # At least 4: git clone, git pull, openclaw cron list, openclaw cron add
-    local count="${output}"
-    [ "$count" -ge 4 ]
+    assert_output --partial '</dev/null'
 }
 
 # ── OpenClaw compatibility ────────────────────────────────────────────────────
@@ -63,26 +61,21 @@ teardown() {
     assert_success
 }
 
-@test "install.sh checks for the scheduler including disabled jobs" {
-    run grep 'cron list --all --json' "$INSTALL_SCRIPT"
+@test "install.sh delegates scheduler setup to the CLI" {
+    # One implementation (in the CLI) creates, detects and upgrades the scheduler
+    run grep '/system/cli/clawflows" setup-scheduler' "$INSTALL_SCRIPT"
     assert_success
+    run grep 'cron add' "$INSTALL_SCRIPT"
+    assert_failure
 }
 
 @test "install.sh does not abort when scheduler setup fails" {
-    # cron add must be guarded by `if` so a failure warns instead of exiting
-    run grep 'if "$OPENCLAW" cron add' "$INSTALL_SCRIPT"
-    assert_success
-    run grep 'Could not set up the scheduler' "$INSTALL_SCRIPT"
+    # setup-scheduler must be guarded by `if` so a failure warns instead of exiting
+    run grep 'if scheduler_msg="$(' "$INSTALL_SCRIPT"
     assert_success
 }
 
 @test "install.sh does not reference removed dashboard command" {
     run grep 'clawflows dashboard' "$INSTALL_SCRIPT"
-    assert_failure
-}
-
-@test "install.sh does not pipe the job list into grep -q" {
-    # Under pipefail a large job list makes `| grep -q` report "not found"
-    run grep -E 'grep -q "clawflows-scheduler"' "$INSTALL_SCRIPT"
     assert_failure
 }

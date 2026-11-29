@@ -1,5 +1,10 @@
 # Updates
 
+## Sun, Nov 29
+
+- ⏰ **The scheduler went on a token diet** — The scheduler used to wake a whole agent every 15 minutes just to ask "anything due?". Now one tiny automation runs `clawflows run-due`, plain code checks the clock, and the agent only wakes up when a workflow actually needs to run. Zero tokens when nothing's due — more bananas for the things that matter! 🍌
+- 🗓️ **Schedules speak cron now** — Write `schedule` as cron (`"0 9 * * 1-5"` = 9am on weekdays) and your agent translates "weekday mornings" for you when it creates the workflow. Old favourites like `"9am, 5pm"` and `"monday 8am"` still work, days and all. `clawflows enable` shows the next run time, `clawflows run-due --dry-run` shows what's due, and `clawflows doctor` points out any schedule the scheduler can't read 🍌
+
 ## Sat, Nov 28
 
 - 🦞 **Road-tested on OpenClaw 2026.11** — Ran the whole install → enable → run → uninstall loop against a real gateway. `clawflows uninstall` now actually removes the scheduler (by job id — `--name` was never a thing, oops!), tells you the truth when it can't reach the gateway, and the scheduler check sees disabled jobs and giant job lists so you never get two schedulers fighting over one banana 🍌

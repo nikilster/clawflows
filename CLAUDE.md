@@ -10,7 +10,7 @@ clawflows/
 │   ├── cli/clawflows          # Main CLI (bash) - ALL LOGIC HERE
 │   ├── install.sh             # Installer script
 │   ├── AGENT.md               # Agent reference guide
-│   ├── scheduler.md           # Scheduler instructions
+│   ├── scheduler.md           # Fallback instructions for OpenClaw without command automations
 │   └── runs/                  # Execution history (gitignored)
 ├── clawflows/
 │   ├── created/               # User-created clawflows (gitignored)
@@ -27,11 +27,19 @@ clawflows/
 - `disable` removes the entry from the registry (never deletes files)
 - Created clawflows override community by name
 
+### Scheduling (one scheduler, no model call)
+- One OpenClaw automation, `clawflows-scheduler`, runs `clawflows run-due` every 5 minutes as a **command payload** (no agent turn, zero tokens when nothing is due)
+- `run-due` reads `registry.json`, evaluates each entry's `schedule` in code via `_schedule_engine()` (embedded Python), and starts each due workflow detached with `clawflows run <name> --scheduled`
+- `schedule` is 5-field cron in local time (`;` between expressions); the older simple wording (`"9am, 5pm"`, `"monday 8am"`, `"every 15 minutes"`) is converted to cron by the same engine. Unreadable schedules are rejected at create/enable
+- Fired slots are tracked in `system/scheduler-state.json` so a slot never runs twice; a late tick looks back up to 60 minutes
+- `_ensure_scheduler()` creates the automation and replaces the old agent-turn scheduler; on OpenClaw without `--command` it falls back to an agent-turn job that reads `system/scheduler.md`
+
 ### What's Gitignored
 - `clawflows/created/*` — user's created clawflows
 - `clawflows/community/*` — clawflows installed from clawflows.ai
 - `clawflows/registry.json` — registry of enabled workflows
 - `system/runs/` — execution history
+- `system/scheduler-state.json`, `system/scheduler.log` — scheduler state and output
 
 ### AGENTS.md Sync (Critical!)
 CLI maintains a block in `~/.openclaw/workspace/AGENTS.md` between markers:

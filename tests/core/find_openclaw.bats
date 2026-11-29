@@ -56,13 +56,17 @@ teardown() {
 
     assert_success
     assert_output --partial "morning-brief enabled"
-    assert_output --partial "Runs daily at"
+    assert_output --partial "Schedule: "
 
     # Verify cron add was called
     assert [ -f "${TEST_TMPDIR}/openclaw.log" ]
     run cat "${TEST_TMPDIR}/openclaw.log"
     assert_output --partial "cron add"
     assert_output --partial "clawflows-scheduler"
+    # The scheduler is a command automation (no model call), not an agent turn
+    assert_output --partial "--command"
+    assert_output --partial "run-due"
+    refute_output --partial "--message"
 }
 
 @test "enable: does not set up scheduler for on-demand workflow" {
@@ -120,7 +124,7 @@ teardown() {
 
     run_clawflows enable morning-brief
     assert_success
-    assert_output --partial "Runs daily at"
+    assert_output --partial "Schedule: "
 
     # Second enable — mock still returns no cron (fresh mock), so it will set up again
     # In real usage, cron list would return the existing job after first add
@@ -223,6 +227,18 @@ teardown() {
     run cat "${TEST_TMPDIR}/openclaw.log"
     assert_output --partial "cron list --all --json"
     refute_output --partial "cron add"
+}
+
+@test "enable: upgrades an old agent-turn scheduler to the command scheduler" {
+    mock_openclaw "cron-json-legacy"
+    create_community_workflow "morning-brief" "☀️" "Morning briefing" "7am"
+
+    run_clawflows enable morning-brief
+
+    assert_success
+    run cat "${TEST_TMPDIR}/openclaw.log"
+    assert_output --partial "--command"
+    assert_output --partial "cron remove job-legacy-1"
 }
 
 @test "uninstall: skips cron removal when openclaw is missing" {
