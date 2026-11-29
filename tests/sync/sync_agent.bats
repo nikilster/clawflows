@@ -87,7 +87,7 @@ teardown() {
     assert_output --partial "9am"
 }
 
-@test "sync-agent: tells the agent schedules are cron and run on their own" {
+@test "sync-agent: tells the agent schedules are plain words and run on their own" {
     touch "$AGENTS_MD"
 
     run_clawflows sync-agent
@@ -96,8 +96,11 @@ teardown() {
     run cat "$AGENTS_MD"
     assert_output --partial "### Scheduled Workflows"
     assert_output --partial "clawflows run-due"
-    assert_output --partial "5-field cron"
-    assert_output --partial "0 9 * * *"
+    # Plain wording first, cron only as a fallback
+    assert_output --partial "in plain words with exact times"
+    assert_output --partial "weekdays at 8:30am"
+    assert_output --partial "first monday of the month at 10am"
+    assert_output --partial "Only if the schedule can't be said that way, use 5-field cron"
 }
 
 @test "sync-agent: with broken registry entries skips them" {

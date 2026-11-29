@@ -371,3 +371,139 @@ scheduled_workflow() {
     run cat "${TEST_TMPDIR}/openclaw.log"
     assert_output --partial "gateway call agent"
 }
+
+# ── Plain-word schedules ──────────────────────────────────────────────────────
+# 2026-11-30 is a Monday; December 2026 starts on a Tuesday.
+
+# assert_due <schedule> <now>   /   assert_not_due <schedule> <now>
+assert_due() {
+    scheduled_workflow "wf" "$1"
+    run_clawflows run-due --dry-run --now "$2"
+    assert_success
+    assert_output --partial "wf ("
+}
+
+assert_not_due() {
+    scheduled_workflow "wf" "$1"
+    run_clawflows run-due --dry-run --now "$2"
+    assert_success
+    assert_output --partial "Nothing due."
+}
+
+@test "wording: 'and' between times, with a day group" {
+    assert_due "weekdays at 9am and 5pm" "2026-12-04 17:00"       # Friday
+    assert_not_due "weekdays at 9am and 5pm" "2026-12-05 17:00"   # Saturday
+}
+
+@test "wording: day ranges" {
+    assert_due "monday to friday 8:30am" "2026-12-02 08:30"       # Wednesday
+    assert_not_due "monday to friday 8:30am" "2026-12-06 08:30"   # Sunday
+    assert_due "mon-fri 8:30am" "2026-12-04 08:30"
+    # A range can wrap around the weekend
+    assert_due "friday through monday at noon" "2026-12-06 12:00" # Sunday
+    assert_not_due "friday through monday at noon" "2026-12-02 12:00"
+}
+
+@test "wording: several days joined with 'and'" {
+    assert_due "every monday and thursday at 6pm" "2026-12-03 18:00"      # Thursday
+    assert_not_due "every monday and thursday at 6pm" "2026-12-02 18:00"  # Wednesday
+}
+
+@test "wording: interval limited to certain days" {
+    assert_due "every 30 minutes on weekdays" "2026-11-30 10:30"
+    assert_not_due "every 30 minutes on weekdays" "2026-12-05 10:30"      # Saturday
+}
+
+@test "wording: interval inside a daytime window" {
+    assert_due "every hour from 9am to 5pm" "2026-11-30 17:00"
+    assert_not_due "every hour from 9am to 5pm" "2026-11-30 18:00"
+    assert_due "every hour between 9am and 5pm on weekdays" "2026-11-30 12:00"
+    assert_not_due "every hour between 9am and 5pm on weekdays" "2026-12-06 12:00"
+}
+
+@test "wording: an uneven interval works inside a window" {
+    assert_due "every 45 minutes from 9am to 12pm" "2026-11-30 10:30"
+    assert_not_due "every 45 minutes from 9am to 12pm" "2026-11-30 10:00"
+}
+
+@test "wording: every other hour and every half hour" {
+    assert_due "every other hour" "2026-11-30 14:00"
+    assert_not_due "every other hour" "2026-11-30 15:00"
+    assert_due "every half hour from 8am to 10am" "2026-11-30 09:30"
+}
+
+@test "wording: several days of the month" {
+    assert_due "1st and 15th at 9am" "2026-12-15 09:00"
+    assert_not_due "1st and 15th at 9am" "2026-12-14 09:00"
+    assert_due "on the 1st of the month at 9am" "2026-12-01 09:00"
+}
+
+@test "wording: first weekday of the month fires only once a month" {
+    assert_due "first monday of the month at 10am" "2026-12-07 10:00"
+    assert_not_due "first monday of the month at 10am" "2026-12-14 10:00"   # second Monday
+    assert_not_due "first monday of the month at 10am" "2026-12-01 10:00"   # the 1st, a Tuesday
+}
+
+@test "wording: nth and last weekday of the month" {
+    assert_due "2nd tuesday at 3pm" "2026-12-08 15:00"
+    assert_not_due "2nd tuesday at 3pm" "2026-12-01 15:00"
+    assert_due "last friday of the month at 5pm" "2026-12-25 17:00"
+    assert_not_due "last friday of the month at 5pm" "2026-12-18 17:00"
+}
+
+@test "wording: last day of the month follows the month's length" {
+    assert_due "last day of the month at 6pm" "2026-11-30 18:00"
+    assert_due "last day of the month at 6pm" "2027-02-28 18:00"
+    assert_not_due "last day of the month at 6pm" "2026-12-30 18:00"
+}
+
+@test "wording: months" {
+    assert_due "january 1st at 9am" "2027-01-01 09:00"
+    assert_not_due "january 1st at 9am" "2026-12-01 09:00"
+    assert_due "every day in december at 8am" "2026-12-10 08:00"
+    assert_not_due "every day in december at 8am" "2026-11-30 08:00"
+}
+
+@test "wording: weekly, monthly and yearly words" {
+    assert_due "weekly on sunday at 12pm" "2026-12-06 12:00"
+    assert_not_due "weekly on sunday at 12pm" "2026-12-07 12:00"
+    assert_due "monthly on the 1st at 5pm" "2026-12-01 17:00"
+    assert_due "yearly on march 15th at 9am" "2027-03-15 09:00"
+}
+
+@test "wording: cron extensions for last day and nth weekday" {
+    assert_due "0 9 L * *" "2026-11-30 09:00"
+    assert_due "0 9 * * 1#1" "2026-12-07 09:00"
+    assert_not_due "0 9 * * 1#1" "2026-12-14 09:00"
+    assert_due "0 17 * * 5L" "2026-12-25 17:00"
+}
+
+# reject_schedule <schedule> <expected message fragment>
+reject_schedule() {
+    create_community_workflow "bad-wf" "🚫" "Bad" "$1"
+    run_clawflows enable bad-wf
+    assert_failure
+    assert_output --partial "can't understand schedule"
+    assert_output --partial "$2"
+    rm -rf "${COMMUNITY_DIR}/1/bad-wf"
+}
+
+@test "wording: refuses to guess" {
+    reject_schedule "morning" "could not understand 'morning'"
+    reject_schedule "twice a day" "could not understand"
+    reject_schedule "weekly at 9am" "'weekly' needs a day"
+    reject_schedule "monthly at 9am" "'monthly' needs a day"
+    reject_schedule "tuesday" "a day was given without a time"
+    reject_schedule "every 7 minutes" "does not divide an hour evenly"
+    reject_schedule "monday the 1st at 9am" "either weekdays or days of the month"
+    reject_schedule "6th monday at 9am" "there is no 6th monday"
+    reject_schedule "every 2 weeks on monday at 9am" "could not understand"
+}
+
+@test "wording: rejection message suggests plain wording before cron" {
+    create_community_workflow "bad-wf" "🚫" "Bad" "sometime"
+    run_clawflows enable bad-wf
+    assert_failure
+    assert_output --partial "weekdays at 8:30am"
+    assert_output --partial "5-field cron"
+}

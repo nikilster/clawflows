@@ -30,7 +30,8 @@ clawflows/
 ### Scheduling (one scheduler, no model call)
 - One OpenClaw automation, `clawflows-scheduler`, runs `clawflows run-due` every 5 minutes as a **command payload** (no agent turn, zero tokens when nothing is due)
 - `run-due` reads `registry.json`, evaluates each entry's `schedule` in code via `_schedule_engine()` (embedded Python), and starts each due workflow detached with `clawflows run <name> --scheduled`
-- `schedule` is 5-field cron in local time (`;` between expressions); the older simple wording (`"9am, 5pm"`, `"monday 8am"`, `"every 15 minutes"`) is converted to cron by the same engine. Unreadable schedules are rejected at create/enable
+- `schedule` is plain wording with exact times in local time (`"weekdays at 9am"`, `"every 30 minutes"`, `"first monday of the month at 10am"`) — the preferred, human-readable format — or 5-field cron (`;` between expressions) for anything the wording can't say. The engine turns wording into cron internally with fixed rules; it never guesses, so vague words (`"morning"`) are rejected at create/enable. Internally cron is extended with `L` (last day of month) and `d#n` / `dL` (nth / last weekday)
+- When adding wording, add it to `parse_wording()`/`parse_interval()` in `_schedule_engine()`, document it in `docs/creating-workflows.md`, and add a case to `tests/core/scheduler.bats`
 - Fired slots are tracked in `system/scheduler-state.json` so a slot never runs twice; a late tick looks back up to 60 minutes
 - `_ensure_scheduler()` creates the automation and replaces the old agent-turn scheduler; on OpenClaw without `--command` it falls back to an agent-turn job that reads `system/scheduler.md`
 
@@ -139,7 +140,7 @@ CLAWFLOWS_DIR="$(cd "$(dirname "$SELF")/../.." && pwd)"
 name: workflow-name
 emoji: 📅
 description: One-line summary
-schedule: "7am, 5pm"        # Optional, omit for on-demand
+schedule: "7am, 5pm"        # Optional, omit for on-demand. Plain wording or cron
 author: @handle             # Optional
 visibility: private         # Optional: public (default), private, hidden, no-sync
 ---

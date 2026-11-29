@@ -328,10 +328,10 @@ When you enable a workflow, your agent automatically knows about it — no resta
 Workflows run on autopilot from the schedule in the WORKFLOW.md file — no manual trigger needed!
 
 ```yaml
-schedule: "0 8,18 * * *"   # 8am and 6pm every day
+schedule: "8am, 6pm"
 ```
 
-Schedules are standard cron in your local time, so they can say exactly what you mean: `"0 9 * * 1-5"` (9am on weekdays), `"*/15 * * * *"` (every 15 minutes). Just tell your agent when you want it to run and it writes the cron for you. Simple times like `"7am"`, `"9am, 5pm"`, `"monday 8am"` and `"every 2 hours"` work too.
+Schedules are written in plain words: `"weekdays at 9am"`, `"every 30 minutes"`, `"every monday and thursday at 6pm"`, `"first monday of the month at 10am"`, `"last day of the month at 6pm"`. Just tell your agent when you want it to run. Times need to be exact (`"8am"`, not `"morning"`), and cron works too for anything unusual.
 
 One lightweight scheduler checks the clock every 5 minutes with plain code, so it uses no tokens unless a workflow is actually due.
 
