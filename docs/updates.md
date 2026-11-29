@@ -3,7 +3,7 @@
 ## Sun, Nov 29
 
 - 🧭 **The scheduler found its way home** — Running the test suite on a machine with a real OpenClaw could quietly point the real scheduler at a throwaway test folder, so runs logged their banana diaries where nobody looked. Tests are now sealed in their own little crate (no real OpenClaw, no real home folder, no real clawflows.ai), and `clawflows setup-scheduler` / `update` / `enable` spot a scheduler aimed at the wrong copy and repair it. `clawflows logs` also stopped slipping on oddly shaped log lines 🍌
-
+- 🧪 **Every test is green again** — 34 tests were still describing the old world (per-run files, a giant AGENTS.md block, a registry variable that no longer existed). They now check how things actually work, and `clawflows logs <name>` says "No runs found for '<name>'" even before the first run instead of a vague "No runs yet". 287 bananas, zero bruises 🍌
 - 💬 **Schedules in plain words** — Say it how you'd say it: `weekdays at 9am and 5pm`, `every 30 minutes on weekdays`, `monday to friday at 8:30am`, `first monday of the month at 10am`, `last day of the month at 6pm`, `january 1st at 9am`. Your agent now writes schedules this way too, so you can actually read them. Cron is still there for the truly weird ones, and vague stuff like "morning" gets a polite "which banana o'clock exactly?" 🍌
 
 - ⏰ **The scheduler went on a token diet** — The scheduler used to wake a whole agent every 15 minutes just to ask "anything due?". Now one tiny automation runs `clawflows run-due`, plain code checks the clock, and the agent only wakes up when a workflow actually needs to run. Zero tokens when nothing's due — more bananas for the things that matter! 🍌

@@ -15,7 +15,7 @@ teardown() {
 # No Runs
 # ============================================================================
 
-@test "logs: no runs directory shows message" {
+@test "logs: no run log shows message" {
     run_clawflows logs
 
     assert_success
@@ -35,7 +35,14 @@ teardown() {
 # Runs With Log Content
 # ============================================================================
 
-@test "logs: shows log content from run file" {
+@test "logs: filter with no run log at all names the workflow" {
+    run_clawflows logs some-workflow
+
+    assert_success
+    assert_output --partial "No runs found for 'some-workflow'"
+}
+
+@test "logs: shows what the run did" {
     create_community_workflow "test-wf" "🧪" "Test workflow"
     create_test_run "test-wf" "2026-03-08" "07:00" "Sent briefing: 65°F, 3 meetings"
 
@@ -46,33 +53,56 @@ teardown() {
     assert_output --partial "Sent briefing: 65°F, 3 meetings"
 }
 
-@test "logs: empty run file shows no log recorded" {
-    create_community_workflow "test-wf" "🧪" "Test workflow"
+@test "logs: run with no output says so" {
     create_test_run "test-wf" "2026-03-08" "07:00"
 
     run_clawflows logs
 
     assert_success
-    assert_output --partial "(no log recorded)"
+    assert_output --partial "(no output recorded)"
 }
 
-@test "logs: shows emoji from workflow" {
-    create_community_workflow "test-wf" "🧪" "Test workflow"
+@test "logs: shows how the run was triggered" {
     create_test_run "test-wf" "2026-03-08" "07:00" "Did stuff"
 
     run_clawflows logs
 
     assert_success
-    assert_output --partial "🧪"
+    assert_output --partial "test-wf [manual]"
 }
 
-@test "logs: unknown workflow uses default emoji" {
-    create_test_run "deleted-wf" "2026-03-08" "07:00" "Did stuff"
+@test "logs: scheduled runs show their time slot" {
+    create_test_run "test-wf" "2026-03-08" "07:01" "Did stuff" "scheduled" "07:00"
 
     run_clawflows logs
 
     assert_success
-    assert_output --partial "📄"
+    assert_output --partial "test-wf [scheduled @ 07:00]"
+}
+
+@test "logs: skips lines that are not valid JSON" {
+    create_test_run "test-wf" "2026-03-08" "07:00" "Good line"
+    echo "this is not json" >> "${CLAWFLOWS_DIR}/system/runs.jsonl"
+
+    run_clawflows logs
+
+    assert_success
+    assert_output --partial "Good line"
+    refute_output --partial "this is not json"
+}
+
+@test "logs: shows at most the 20 newest runs" {
+    local i
+    for i in $(seq 10 34); do
+        create_test_run "test-wf" "2026-03-08" "07:${i}" "run-${i}"
+    done
+
+    run_clawflows logs
+
+    assert_success
+    assert_output --partial "run-34"
+    assert_output --partial "run-15"
+    refute_output --partial "run-14"
 }
 
 # ============================================================================
@@ -125,21 +155,20 @@ teardown() {
 # Header Format
 # ============================================================================
 
-@test "logs: header contains date, time, and workflow name" {
+@test "logs: header contains timestamp and workflow name" {
     create_test_run "my-wf" "2026-03-08" "14:30" "Some log"
 
     run_clawflows logs
 
     assert_success
-    assert_output --partial "─── 2026-03-08 14:30"
-    assert_output --partial "my-wf ───"
+    assert_output --partial "─── 2026-03-08T14:30:00 my-wf [manual] ───"
 }
 
 # ============================================================================
-# cmd_run() captures output
+# Runs are logged by the agent, not by the CLI
 # ============================================================================
 
-@test "run: creates run file in system/runs" {
+@test "run: does not write run files itself" {
     create_community_workflow "test-workflow" "🧪" "Test workflow"
     enable_workflow "test-workflow"
     mock_openclaw "missing"
@@ -147,10 +176,10 @@ teardown() {
     run_clawflows run test-workflow
 
     assert_success
-    # Should have created a run file for today
-    local today
-    today="$(date +%Y-%m-%d)"
-    [ -d "${CLAWFLOWS_DIR}/system/runs/${today}/test-workflow" ]
+    # The old per-run files under system/runs/ are gone; the agent appends
+    # to system/runs.jsonl when it actually runs the workflow.
+    assert [ ! -d "${CLAWFLOWS_DIR}/system/runs" ]
+    assert [ ! -f "${CLAWFLOWS_DIR}/system/runs.jsonl" ]
 }
 
 # ============================================================================

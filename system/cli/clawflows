@@ -2593,7 +2593,11 @@ cmd_logs() {
   local runs_file="$CLAWFLOWS_DIR/system/runs.jsonl"
 
   if [ ! -f "$runs_file" ]; then
-    echo "No runs yet."
+    if [ -n "$filter_name" ]; then
+      echo "No runs found for '$filter_name'."
+    else
+      echo "No runs yet."
+    fi
     return
   fi
 

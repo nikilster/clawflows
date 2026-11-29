@@ -38,6 +38,8 @@ setup_test_environment() {
     export CREATED_DIR="${CLAWFLOWS_DIR}/clawflows/created"
     export COMMUNITY_DIR="${CLAWFLOWS_DIR}/clawflows/community"
     export CLAWFLOWS_JSON="${CLAWFLOWS_DIR}/clawflows/registry.json"
+    # Older tests call the registry REGISTRY_FILE
+    export REGISTRY_FILE="$CLAWFLOWS_JSON"
 
     # Create directory structure
     mkdir -p "$CREATED_DIR"
@@ -506,13 +508,20 @@ EOF
 # create_test_run creates a run marker file
 # Usage: create_test_run <workflow-name> <date> <time> [log-content]
 create_test_run() {
-    local name="$1" date="$2" time="$3" log="${4:-}"
-    mkdir -p "${CLAWFLOWS_DIR}/system/runs/${date}/${name}"
-    if [ -n "$log" ]; then
-        printf '%s' "$log" > "${CLAWFLOWS_DIR}/system/runs/${date}/${name}/${time}"
-    else
-        touch "${CLAWFLOWS_DIR}/system/runs/${date}/${name}/${time}"
-    fi
+    # Usage: create_test_run <name> <YYYY-MM-DD> <HH:MM> [output] [trigger] [scheduled_time]
+    # Appends one line to system/runs.jsonl, the single run log the CLI reads.
+    local name="$1" date="$2" time="$3" log="${4:-}" trigger="${5:-manual}" slot="${6:-}"
+    mkdir -p "${CLAWFLOWS_DIR}/system"
+    RUN_NAME="$name" RUN_TS="${date}T${time}:00" RUN_LOG="$log" RUN_TRIGGER="$trigger" RUN_SLOT="$slot" \
+    python3 -c '
+import json, os
+entry = {"timestamp": os.environ["RUN_TS"], "workflow": os.environ["RUN_NAME"],
+         "trigger": os.environ["RUN_TRIGGER"]}
+if os.environ["RUN_SLOT"]:
+    entry["scheduled_time"] = os.environ["RUN_SLOT"]
+entry["output"] = os.environ["RUN_LOG"]
+print(json.dumps(entry, ensure_ascii=False))
+' >> "${CLAWFLOWS_DIR}/system/runs.jsonl"
 }
 
 # ============================================================================

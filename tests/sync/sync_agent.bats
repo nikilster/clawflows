@@ -137,16 +137,16 @@ json.dump(data, open('${REGISTRY_FILE}', 'w'), indent=2)
 # Content Tests
 # ============================================================================
 
-@test "sync-agent: includes CLI commands section" {
+@test "sync-agent: points the agent at the CLI help instead of listing every command" {
     touch "$AGENTS_MD"
 
     run_clawflows sync-agent
 
     assert_success
     run cat "$AGENTS_MD"
-    assert_output --partial "CLI Commands"
+    assert_output --partial "### References"
+    assert_output --partial "clawflows --help"
     assert_output --partial "clawflows list"
-    assert_output --partial "clawflows enable"
 }
 
 @test "sync-agent: includes workflow file paths" {
