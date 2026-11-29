@@ -43,17 +43,23 @@ grep "\"workflow\":\"<name>\".*\"scheduled_time\":\"<HH:MM>\"" system/runs.jsonl
 
 For each workflow that is due and hasn't run:
 
-1. Read the full `WORKFLOW.md`
-2. Execute it according to its instructions
-3. Append one JSONL line to `system/runs.jsonl` describing what you did:
+1. Run it through the normal ClawFlows run path:
+
+```bash
+clawflows run "<name>" --scheduled --scheduled-time "<HH:MM>" --input "Scheduled workflow <name> is due for the <HH:MM> slot."
+```
+
+`clawflows run` is responsible for reading the `WORKFLOW.md`, executing it in an isolated scheduled session, incrementing the run count, and appending the JSONL run record. Do not call `clawflows count-run` yourself — that would count the run twice.
+
+If `clawflows run` fails before it can log the result, append one blocked JSONL line yourself:
 
 ```bash
 cat >> system/runs.jsonl << 'EOF'
-{"timestamp":"<ISO timestamp now>","workflow":"<name>","trigger":"scheduled","scheduled_time":"<HH:MM>","output":"<what you actually did>"}
+{"timestamp":"<ISO timestamp now>","workflow":"<name>","trigger":"scheduled","scheduled_time":"<HH:MM>","output":"Blocked: clawflows run failed before the workflow completed."}
 EOF
 ```
 
-**The `output` field must describe the concrete user-facing actions you took.** Name the channel, target, and what was sent/changed. Examples:
+**The logged `output` field must describe the concrete user-facing actions taken.** Name the channel, target, and what was sent/changed. Examples:
 
 - `"Sent morning briefing to Telegram 345754343: 65F NYC, 3 meetings, top goal ship clawflows v2."`
 - `"Archived 8 junk emails, flagged 2 urgent (from Stripe, from landlord). No replies sent."`

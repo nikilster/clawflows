@@ -87,6 +87,18 @@ teardown() {
     assert_output --partial "9am"
 }
 
+@test "sync-agent: documents scheduled run flags" {
+    touch "$AGENTS_MD"
+
+    run_clawflows sync-agent
+
+    assert_success
+    run cat "$AGENTS_MD"
+    assert_output --partial "### Running a Scheduled Workflow"
+    assert_output --partial "--scheduled --scheduled-time"
+    assert_output --partial "--session-key"
+}
+
 @test "sync-agent: with broken registry entries skips them" {
     create_community_workflow "valid-workflow" "✅" "Valid workflow"
     enable_workflow "valid-workflow"

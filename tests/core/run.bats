@@ -79,6 +79,37 @@ teardown() {
     assert_output --partial "Mock openclaw"
 }
 
+@test "run: scheduled mode uses lightweight isolated session" {
+    create_community_workflow "test-workflow" "🧪" "Test workflow"
+    enable_workflow "test-workflow"
+    mock_openclaw "success"
+
+    run_clawflows run test-workflow --scheduled --scheduled-time "09:00"
+
+    assert_success
+    assert_output --partial "Running test-workflow for scheduled slot 09:00"
+
+    run cat "${TEST_TMPDIR}/openclaw.log"
+    assert_output --partial "gateway call agent"
+    assert_output --partial "\"sessionKey\": \"agent:main:clawflows-test-workflow-"
+    assert_output --partial "\"bootstrapContextMode\": \"lightweight\""
+    assert_output --partial "\"bootstrapContextRunKind\": \"cron\""
+}
+
+@test "run: scheduled mode logs scheduled trigger without stray escapes" {
+    create_community_workflow "test-workflow" "🧪" "Test workflow"
+    enable_workflow "test-workflow"
+    mock_openclaw "success"
+
+    run_clawflows run test-workflow --scheduled --scheduled-time "09:00"
+
+    assert_success
+    run cat "${TEST_TMPDIR}/openclaw.log"
+    assert_output --partial 'trigger\":\"scheduled\"'
+    assert_output --partial 'scheduled_time\":\"09:00\"'
+    refute_output --partial '\\\"'
+}
+
 @test "run: fallback without openclaw shows instructions" {
     create_community_workflow "test-workflow" "🧪" "Test workflow"
     enable_workflow "test-workflow"

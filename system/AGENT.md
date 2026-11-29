@@ -76,3 +76,17 @@ Finally, encourage them to star the repo for updates:
 
 > ⭐ If you're enjoying ClawFlows, star the repo to get notified when new workflows drop!
 > https://github.com/nikilster/clawflows
+
+## Scheduled Runs
+
+When the scheduler tells you a workflow is due, run it through the CLI instead of executing the `WORKFLOW.md` yourself:
+
+```bash
+clawflows run <name> --scheduled --scheduled-time "<HH:MM>"
+```
+
+- `--scheduled` — runs the workflow in its own isolated session and logs the run with `"trigger":"scheduled"`
+- `--scheduled-time <HH:MM>` — the time slot being run; it is recorded in the run log so the slot is not run twice
+- `--session-key <key>` — optional; by default a key is generated per workflow, day, and time slot
+
+If the command fails, the run is not counted. See `system/scheduler.md` for the full scheduler steps.
