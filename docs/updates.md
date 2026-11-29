@@ -1,5 +1,10 @@
 # Updates
 
+## Sun, Nov 29
+
+- 🧹 **Uninstall actually removes the scheduler now** — Tested against OpenClaw 2026.11.11 and found `clawflows uninstall` was shouting "Removed scheduler cron" while the job sat there munching bananas every 15 minutes. New OpenClaw removes automations by id (`cron rm <id>`), not `--name`, so we now look the id up first and only say "Removed" when it's really gone. No more ghost bananas 🍌👻
+- 🧪 Un-staled two `--from-json` tests that still expected unquoted emoji. Bello, green checkmarks!
+
 ## Sun, Apr 19
 
 - 🔧 Fixed `--from-json` truncating the description at the first escaped quote. The old parser used `[^"]*` which halted at any `"` character, including an escaped `\"`, so a description like `Log food with "Breakfast" and "Dinner"` got chopped to `Log food with ` and the rest silently vanished. `create --from-json` now hands JSON off to `jq` when it is installed, so escaped quotes, backslashes, and every other JSON escape survive intact. The grep/sed fallback still runs on systems without jq, with the limitation documented inline. Banana pieces reunited 🍌

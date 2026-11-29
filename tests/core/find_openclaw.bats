@@ -134,7 +134,36 @@ teardown() {
 # Uninstall + Scheduler Cron Removal Tests
 # ============================================================================
 
-@test "uninstall: removes scheduler cron when openclaw is available" {
+@test "uninstall: removes scheduler cron by id when openclaw is available" {
+    mock_openclaw "cron-json"
+    setup_agents_md
+
+    run_clawflows uninstall <<< "y"
+
+    assert_success
+    assert_output --partial "Removed scheduler cron"
+
+    run cat "${TEST_TMPDIR}/openclaw.log"
+    assert_output --partial "cron rm e65b2993-826f-4683-a8f3-22ed1d868a43"
+    refute_output --partial "aaaa-other-job"
+    refute_output --partial "--name"
+}
+
+@test "uninstall: falls back to table output when cron list --json is unavailable" {
+    mock_openclaw "cron-table"
+    setup_agents_md
+
+    run_clawflows uninstall <<< "y"
+
+    assert_success
+    assert_output --partial "Removed scheduler cron"
+
+    run cat "${TEST_TMPDIR}/openclaw.log"
+    assert_output --partial "cron rm e65b2993-826f-4683-a8f3-22ed1d868a43"
+    refute_output --partial "aaaa-other-job"
+}
+
+@test "uninstall: reports success when no scheduler cron exists" {
     mock_openclaw "success"
     setup_agents_md
 
@@ -144,8 +173,18 @@ teardown() {
     assert_output --partial "Removed scheduler cron"
 
     run cat "${TEST_TMPDIR}/openclaw.log"
-    assert_output --partial "cron remove"
-    assert_output --partial "clawflows-scheduler"
+    refute_output --partial "cron rm"
+}
+
+@test "uninstall: warns instead of claiming removal when openclaw fails" {
+    mock_openclaw "fail"
+    setup_agents_md
+
+    run_clawflows uninstall <<< "y"
+
+    assert_success
+    refute_output --partial "Removed scheduler cron"
+    assert_output --partial "Could not remove the scheduler cron"
 }
 
 @test "uninstall: skips cron removal when openclaw is missing" {

@@ -46,6 +46,37 @@ _find_openclaw() {
   done
 }
 
+# ── Scheduler cron removal ──────────────────────────────────────────────────
+# Current OpenClaw removes jobs by id (`cron rm <id>`), so look the id up by
+# name first. Returns 0 if the scheduler is gone afterwards (or never existed).
+_scheduler_cron_ids() {
+  local oc="$1"
+  # JSON output: split into one token per line, remember the last "id" seen,
+  # print it when the matching "name" shows up.
+  "$oc" cron list --json </dev/null 2>/dev/null | tr ',{}' '\n\n\n' | awk '
+    /"id"[[:space:]]*:/ { id=$0; sub(/.*"id"[[:space:]]*:[[:space:]]*"/, "", id); sub(/".*/, "", id) }
+    /"name"[[:space:]]*:[[:space:]]*"clawflows-scheduler"/ { if (id != "") print id }
+  ' || true
+}
+
+_remove_scheduler_cron() {
+  local oc="$1" ids id failed=0
+  ids="$(_scheduler_cron_ids "$oc")"
+  if [ -z "$ids" ]; then
+    # Fall back to the table output: id is the first column
+    ids="$("$oc" cron list </dev/null 2>/dev/null | awk '/clawflows-scheduler/ { print $1 }' || true)"
+  fi
+  if [ -z "$ids" ]; then
+    # Nothing listed. If the list call itself works, there is nothing to remove.
+    "$oc" cron list </dev/null >/dev/null 2>&1
+    return $?
+  fi
+  for id in $ids; do
+    "$oc" cron rm "$id" </dev/null >/dev/null 2>&1 || failed=1
+  done
+  return $failed
+}
+
 # ── Helpers ─────────────────────────────────────────────────────────────────
 
 cmd_help() {
@@ -752,8 +783,12 @@ cmd_uninstall() {
   local oc
   oc="$(_find_openclaw)"
   if [ -n "$oc" ]; then
-    "$oc" cron remove --name "clawflows-scheduler" </dev/null >/dev/null 2>&1 || true
-    echo "  Removed scheduler cron"
+    if _remove_scheduler_cron "$oc"; then
+      echo "  Removed scheduler cron"
+    else
+      echo "  ⚠️  Could not remove the scheduler cron automatically."
+      echo "     Run: openclaw cron list   then: openclaw cron rm <id>"
+    fi
   fi
 
   echo ""

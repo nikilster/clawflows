@@ -423,6 +423,46 @@ else
 fi
 exit 0
 EOF
+    elif [[ "$behavior" == "cron-json" || "$behavior" == "cron-table" ]]; then
+        # Simulates current OpenClaw: jobs are removed by id (`cron rm <id>`),
+        # `--name` is rejected. cron-table omits --json support (table only).
+        cat > "${TEST_TMPDIR}/bin/openclaw" << EOF
+#!/bin/bash
+echo "\$*" >> "${log_file}"
+if [[ "\$*" == *"--name"* && "\$2" != "add" ]]; then
+    echo 'OpenClaw does not recognize option "--name".' >&2
+    exit 1
+fi
+if [[ "\$1" == "cron" && "\$2" == "list" && "\$3" == "--json" ]]; then
+    [[ "${behavior}" == "cron-table" ]] && exit 1
+    cat << 'JSON'
+{
+  "jobs": [
+    {
+      "id": "aaaa-other-job",
+      "declarationKey": "memory-core:memory-dreaming-promotion",
+      "name": "Memory Dreaming Promotion",
+      "schedule": { "kind": "cron", "expr": "0 3 * * *" }
+    },
+    {
+      "id": "e65b2993-826f-4683-a8f3-22ed1d868a43",
+      "name": "clawflows-scheduler",
+      "enabled": true,
+      "schedule": { "kind": "cron", "expr": "*/15 * * * *" }
+    }
+  ],
+  "total": 2
+}
+JSON
+elif [[ "\$1" == "cron" && "\$2" == "list" ]]; then
+    echo "ID                                   Declaration  Name                 Schedule"
+    echo "aaaa-other-job                       memory-co... Memory Dreaming P... cron 0 3 * * *"
+    echo "e65b2993-826f-4683-a8f3-22ed1d868a43 -            clawflows-scheduler  cron */15 * * * *"
+else
+    echo "Mock openclaw: \$*"
+fi
+exit 0
+EOF
     else
         cat > "${TEST_TMPDIR}/bin/openclaw" << EOF
 #!/bin/bash
