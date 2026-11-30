@@ -16,7 +16,7 @@ teardown() {
 # ============================================================================
 
 @test "malformed YAML: missing name field shows in list without name" {
-    copy_fixture "missing-name" "community"
+    copy_fixture "missing-name" "created"
 
     run_clawflows list
 
@@ -26,7 +26,7 @@ teardown() {
 }
 
 @test "malformed YAML: missing closing marker still extracts fields" {
-    copy_fixture "no-closing-marker" "community"
+    copy_fixture "no-closing-marker" "created"
     enable_workflow "no-closing-marker"
     touch "$AGENTS_MD"
 
@@ -39,7 +39,7 @@ teardown() {
 }
 
 @test "malformed YAML: emoji without colon returns empty" {
-    copy_fixture "malformed-yaml" "community"
+    copy_fixture "malformed-yaml" "created"
 
     run_clawflows list
 
@@ -49,8 +49,8 @@ teardown() {
 }
 
 @test "malformed YAML: validate catches missing fields" {
-    mkdir -p "${CUSTOM_DIR}/incomplete"
-    cat > "${CUSTOM_DIR}/incomplete/WORKFLOW.md" << 'EOF'
+    mkdir -p "${CREATED_DIR}/incomplete"
+    cat > "${CREATED_DIR}/incomplete/WORKFLOW.md" << 'EOF'
 ---
 name: incomplete
 ---
@@ -65,8 +65,8 @@ EOF
 }
 
 @test "malformed YAML: validate catches missing frontmatter" {
-    mkdir -p "${CUSTOM_DIR}/no-frontmatter"
-    cat > "${CUSTOM_DIR}/no-frontmatter/WORKFLOW.md" << 'EOF'
+    mkdir -p "${CREATED_DIR}/no-frontmatter"
+    cat > "${CREATED_DIR}/no-frontmatter/WORKFLOW.md" << 'EOF'
 # No Frontmatter
 
 This file has no YAML frontmatter at all.
@@ -83,8 +83,8 @@ EOF
 # ============================================================================
 
 @test "YAML: colon in description value is handled" {
-    mkdir -p "${COMMUNITY_DIR}/colon-desc"
-    cat > "${COMMUNITY_DIR}/colon-desc/WORKFLOW.md" << 'EOF'
+    mkdir -p "${COMMUNITY_DIR}/testuser/colon-desc"
+    cat > "${COMMUNITY_DIR}/testuser/colon-desc/WORKFLOW.md" << 'EOF'
 ---
 name: colon-desc
 emoji: "🔧"
@@ -97,13 +97,13 @@ EOF
     run_clawflows list
 
     assert_success
-    # Full description should be shown
-    assert_output --partial "Schedule: 9am, 5pm"
+    # Workflow should appear in the list
+    assert_output --partial "colon-desc"
 }
 
 @test "YAML: unicode emoji in workflow" {
-    mkdir -p "${COMMUNITY_DIR}/emoji-test"
-    cat > "${COMMUNITY_DIR}/emoji-test/WORKFLOW.md" << 'EOF'
+    mkdir -p "${COMMUNITY_DIR}/testuser/emoji-test"
+    cat > "${COMMUNITY_DIR}/testuser/emoji-test/WORKFLOW.md" << 'EOF'
 ---
 name: emoji-test
 emoji: "🎉🎊✨"

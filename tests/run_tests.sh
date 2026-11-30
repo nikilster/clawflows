@@ -2,7 +2,7 @@
 # Run all clawflows tests
 #
 #   ./tests/run_tests.sh                    # everything
-#   ./tests/run_tests.sh core/enable.bats   # one file (or directory), relative to tests/
+#   ./tests/run_tests.sh core/list.bats     # one file (or directory), relative to tests/
 #
 # Test files run in parallel when GNU parallel is installed (brew install parallel).
 # Set JOBS=1 to force a serial run, or JOBS=N to pick the number of workers.

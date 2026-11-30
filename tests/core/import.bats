@@ -144,17 +144,17 @@ EOF
 
     [ "$status" -eq 0 ]
     echo "$output" | grep -q "Downloaded from:"
-    echo "$output" | grep -q "Review workflows before enabling"
+    echo "$output" | grep -q "Review it before saving"
     echo "$output" | grep -q "Cancelled"
     # Should NOT have saved
-    [ ! -d "${CUSTOM_DIR}/warn-wf" ]
+    [ ! -d "${CREATED_DIR}/warn-wf" ]
 }
 
 # ============================================================================
 # Import to Custom Directory
 # ============================================================================
 
-@test "import: saves workflow to custom directory" {
+@test "import: saves workflow to created directory" {
     local wf_file="${TEST_TMPDIR}/good.md"
     _create_test_wf_file "$wf_file" "imported-wf" "x" "An imported workflow"
     _mock_curl_with_file "$wf_file"
@@ -165,24 +165,24 @@ EOF
     status=$?
 
     [ "$status" -eq 0 ]
-    echo "$output" | grep -q "Saved to custom/imported-wf"
-    [ -f "${CUSTOM_DIR}/imported-wf/WORKFLOW.md" ]
-    grep -q "name: imported-wf" "${CUSTOM_DIR}/imported-wf/WORKFLOW.md"
+    echo "$output" | grep -q "Saved to created/imported-wf"
+    [ -f "${CREATED_DIR}/imported-wf/WORKFLOW.md" ]
+    grep -q "name: imported-wf" "${CREATED_DIR}/imported-wf/WORKFLOW.md"
 }
 
-@test "import: enables workflow when user accepts" {
+@test "import: saved workflow is on right away" {
     local wf_file="${TEST_TMPDIR}/good.md"
     _create_test_wf_file "$wf_file" "auto-enable-wf" "x" "Will be auto-enabled"
     _mock_curl_with_file "$wf_file"
     mock_openclaw "missing"
 
-    # Pipe "y" to save, empty line for enable (default Y)
-    output="$(printf 'y\n\n' | "$TEST_CLI" import "https://example.com/WORKFLOW.md" 2>&1)"
+    # Pipe "y" to save — there is no separate enable step
+    output="$(printf 'y\n' | "$TEST_CLI" import "https://example.com/WORKFLOW.md" 2>&1)"
     status=$?
 
     [ "$status" -eq 0 ]
-    echo "$output" | grep -q "auto-enable-wf enabled"
-    [ -L "${ENABLED_DIR}/auto-enable-wf" ]
+    echo "$output" | grep -q "auto-enable-wf is on"
+    assert_workflow_enabled "auto-enable-wf"
 }
 
 # ============================================================================
@@ -218,7 +218,7 @@ EOF
     status=$?
 
     [ "$status" -eq 0 ]
-    echo "$output" | grep -q "Saved to custom/overwrite-wf"
-    grep -q "New version" "${CUSTOM_DIR}/overwrite-wf/WORKFLOW.md"
+    echo "$output" | grep -q "Saved to created/overwrite-wf"
+    grep -q "New version" "${CREATED_DIR}/overwrite-wf/WORKFLOW.md"
 }
 

@@ -22,7 +22,7 @@ teardown() {
 
     assert_success
     assert_output --partial "Created"
-    assert [ -f "${CUSTOM_DIR}/test-workflow/WORKFLOW.md" ]
+    assert [ -f "${CREATED_DIR}/test-workflow/WORKFLOW.md" ]
 }
 
 @test "create --from-json: generates correct WORKFLOW.md content" {
@@ -33,20 +33,20 @@ teardown() {
     assert_success
 
     # Check file content
-    run cat "${CUSTOM_DIR}/my-test/WORKFLOW.md"
+    run cat "${CREATED_DIR}/my-test/WORKFLOW.md"
     assert_output --partial "name: my-test"
     assert_output --partial "description: One line summary"
     assert_output --partial "Detailed description here"
 }
 
-@test "create --from-json: auto-enables new workflow" {
+@test "create --from-json: new workflow is on right away" {
     local json='{"name": "auto-enabled", "summary": "Auto enable test", "description": "Should be enabled"}'
 
     run_clawflows create --from-json "$json"
 
     assert_success
-    assert_output --partial "auto-enabled enabled"
-    assert [ -L "${ENABLED_DIR}/auto-enabled" ]
+    assert_output --partial "auto-enabled is on"
+    assert_workflow_enabled "auto-enabled"
 }
 
 @test "create --from-json: with missing name fails" {
@@ -92,7 +92,7 @@ teardown() {
     run_clawflows create --from-json "$json"
 
     assert_success
-    run cat "${CUSTOM_DIR}/scheduled-wf/WORKFLOW.md"
+    run cat "${CREATED_DIR}/scheduled-wf/WORKFLOW.md"
     assert_output --partial 'schedule: "9am"'
 }
 
@@ -102,7 +102,7 @@ teardown() {
     run_clawflows create --from-json "$json"
 
     assert_success
-    run cat "${CUSTOM_DIR}/emoji-wf/WORKFLOW.md"
+    run cat "${CREATED_DIR}/emoji-wf/WORKFLOW.md"
     assert_output --partial 'emoji: "🚀"'
 }
 
@@ -112,7 +112,7 @@ teardown() {
     run_clawflows create --from-json "$json"
 
     assert_success
-    run cat "${CUSTOM_DIR}/no-emoji/WORKFLOW.md"
+    run cat "${CREATED_DIR}/no-emoji/WORKFLOW.md"
     assert_output --partial 'emoji: "🔧"'
 }
 
@@ -122,14 +122,13 @@ teardown() {
     run_clawflows create --from-json "$json"
 
     assert_success
-    run cat "${CUSTOM_DIR}/authored-wf/WORKFLOW.md"
+    run cat "${CREATED_DIR}/authored-wf/WORKFLOW.md"
     assert_output --partial "author: @testuser"
 }
 
 @test "create --from-json: with empty json fails" {
-    # Empty JSON falls back to reading stdin, so give it an empty one —
-    # otherwise this waits forever on whatever stdin the test run inherited
-    run_clawflows create --from-json "" < /dev/null
+    # Close stdin so this never waits on input, wherever the suite is run
+    run_clawflows create --from-json "" </dev/null
 
     assert_failure
     assert_output --partial "No JSON provided"
@@ -166,7 +165,7 @@ Do something useful
     run_clawflows create --from-json "$json"
 
     assert_success
-    assert [ -f "${CUSTOM_DIR}/spaced-wf/WORKFLOW.md" ]
+    assert [ -f "${CREATED_DIR}/spaced-wf/WORKFLOW.md" ]
 }
 
 @test "create --from-json: generates title from name" {
@@ -175,7 +174,7 @@ Do something useful
     run_clawflows create --from-json "$json"
 
     assert_success
-    run cat "${CUSTOM_DIR}/my-cool-workflow/WORKFLOW.md"
+    run cat "${CREATED_DIR}/my-cool-workflow/WORKFLOW.md"
     # Should have title case heading
     assert_output --partial "# My Cool Workflow"
 }
@@ -194,7 +193,7 @@ Do something useful
     run_clawflows create --from-json "$json"
 
     assert_success
-    run cat "${CUSTOM_DIR}/quoted-desc/WORKFLOW.md"
+    run cat "${CREATED_DIR}/quoted-desc/WORKFLOW.md"
     # The full description, with all three quoted fragments, must be present.
     assert_output --partial 'Log food with "Breakfast" and "Dinner" slots at "08:30:00"'
     # And the pre-fix truncation marker (description ending at the first `\"`)
@@ -213,6 +212,6 @@ Do something useful
     run_clawflows create --from-json "$json"
 
     assert_success
-    run cat "${CUSTOM_DIR}/backslash-desc/WORKFLOW.md"
+    run cat "${CREATED_DIR}/backslash-desc/WORKFLOW.md"
     assert_output --partial 'Path uses \\ as separator'
 }
