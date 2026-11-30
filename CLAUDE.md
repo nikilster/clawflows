@@ -9,8 +9,9 @@ clawflows/
 ├── system/
 │   ├── cli/clawflows          # Main CLI (bash) - ALL LOGIC HERE
 │   ├── install.sh             # Installer script
-│   ├── AGENT.md               # Agent reference guide
-│   ├── scheduler.md           # Scheduler instructions
+│   ├── AGENT.md               # Agent install guide (README points agents here)
+│   ├── using-clawflows.md     # Agent instructions for managing workflows (read on demand)
+│   ├── scheduler.md           # Fallback instructions for OpenClaw without command automations
 │   └── runs/                  # Execution history (gitignored)
 ├── clawflows/
 │   ├── created/               # User-created clawflows (gitignored)
@@ -30,12 +31,22 @@ clawflows/
 - `clawflows/.pause-migrated` marks the one-time upgrade from the old model, where unregistered workflows were registered as paused
 - Created clawflows override community by name
 
+### Scheduling (one scheduler, no model call)
+- One OpenClaw automation, `clawflows-scheduler`, runs `clawflows run-due` every 5 minutes as a **command payload** (no agent turn, zero tokens when nothing is due)
+- `run-due` reads `registry.json`, evaluates each entry's `schedule` in code via `_schedule_engine()` (embedded Python), and starts each due workflow detached with `clawflows run <name> --scheduled`
+- `schedule` is plain wording with exact times in local time (`"weekdays at 9am"`, `"every 30 minutes"`, `"first monday of the month at 10am"`) — the preferred, human-readable format — or 5-field cron (`;` between expressions) for anything the wording can't say. The engine turns wording into cron internally with fixed rules; it never guesses, so vague words (`"morning"`) are rejected at create/enable. Internally cron is extended with `L` (last day of month) and `d#n` / `dL` (nth / last weekday)
+- When adding wording, add it to `parse_wording()`/`parse_interval()` in `_schedule_engine()`, document it in `docs/creating-workflows.md`, and add a case to `tests/core/scheduler.bats`
+- Fired slots are tracked in `system/scheduler-state.json` so a slot never runs twice; a late tick looks back up to 60 minutes
+- The registry's `schedule` is copied from WORKFLOW.md at create/install. `_refresh_schedules()` (called by `sync-agent` and every `run-due`) carries later WORKFLOW.md edits across; an unreadable edit is skipped and the old schedule keeps running. `clawflows doctor` reports any difference
+- `_ensure_scheduler()` creates the automation and replaces the old agent-turn scheduler; on OpenClaw without `--command` it falls back to an agent-turn job that reads `system/scheduler.md`
+
 ### What's Gitignored
 - `clawflows/created/*` — user's created clawflows
 - `clawflows/community/*` — clawflows installed from clawflows.ai
 - `clawflows/registry.json` — registry of your workflows
 - `clawflows/.pause-migrated` — one-time migration marker
 - `system/runs/` — execution history
+- `system/scheduler-state.json`, `system/scheduler.log` — scheduler state and output
 
 ### AGENTS.md Sync (Critical!)
 CLI maintains a block in `~/.openclaw/workspace/AGENTS.md` between markers:
@@ -46,18 +57,20 @@ CLI maintains a block in `~/.openclaw/workspace/AGENTS.md` between markers:
 ```
 Called automatically on create/install/pause/resume/delete/update. Manual refresh: `clawflows sync-agent`.
 
-**The agent only knows what's in AGENTS.md.** Whenever you change the system:
-- New CLI command → Add to `_build_block()` CLI Commands section
-- New capability/feature → Add a new section in `_build_block()`
-- Change how something works → Update the relevant section in `_build_block()`
+**Keep the block tiny.** AGENTS.md is loaded on every agent turn, so the block holds only what the agent needs every turn: the run command, when to offer a new clawflow, the enabled workflows list, and a pointer to `system/using-clawflows.md`. `tests/core/build_block.bats` fails if the fixed text grows past its size limit.
 
-The `_build_block()` function generates what the agent sees. If it's not there, the agent won't know about it.
+**Everything else goes in `system/using-clawflows.md`**, which the agent reads only when it is about to create, edit, pause, resume, delete, schedule, or troubleshoot a workflow. Whenever you change the system:
+- New CLI command the agent should use → Add to `system/using-clawflows.md`
+- New capability/feature → Add a section in `system/using-clawflows.md`
+- Change how something works → Update the relevant section there
+
+If it's not in the block or in `system/using-clawflows.md`, the agent won't know about it. Only touch `_build_block()` for something the agent must know on every turn.
 
 ## Every Change Checklist
 
 Every change—no matter how small—requires all three:
 
-1. **Update the agent instructions** — If the change affects CLI behavior, commands, or install flow, update `system/AGENT.md` (the agent install/reference guide) and `_build_block()` in the CLI (the auto-synced AGENTS.md content). The agent only knows what these files tell it.
+1. **Update the agent instructions** — If the change affects CLI behavior, commands, or install flow, update `system/using-clawflows.md` (what the agent reads before managing workflows) and `system/AGENT.md` (the install guide). Change `_build_block()` (the auto-synced AGENTS.md content) only for something the agent needs on every turn. The agent only knows what these files tell it.
 2. **Write tests** — Add or update BATS tests in `tests/`. See the Testing section below for conventions. Use the existing `test_helper.bash` helpers. Every new command, flag, or behavior change needs test coverage.
 3. **Update `docs/updates.md`** — Add a fun, personality-filled entry about what changed. Write it like Dave the Happy Minion would—enthusiastic, playful, with banana references welcome. Keep it short (1-3 lines per entry).
 
@@ -92,7 +105,7 @@ die() { echo "error: $1" >&2; exit 1; }
    esac
    ```
 3. Add to `cmd_help()` text
-4. **IMPORTANT: Update `_build_block()`** — Add to CLI Commands section so the agent learns about it via AGENTS.md sync
+4. **IMPORTANT: Update `system/using-clawflows.md`** — so the agent learns about it (AGENTS.md only points there)
 
 ### Workflow Lookup
 Always use `_find_workflow()` — checks created/ before community/:
@@ -136,7 +149,7 @@ CLAWFLOWS_DIR="$(cd "$(dirname "$SELF")/../.." && pwd)"
 name: workflow-name
 emoji: 📅
 description: One-line summary
-schedule: "7am, 5pm"        # Optional, omit for on-demand
+schedule: "7am, 5pm"        # Optional, omit for on-demand. Plain wording or cron
 author: @handle             # Optional
 visibility: private         # Optional: public (default), private, hidden, no-sync
 ---

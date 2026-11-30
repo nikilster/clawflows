@@ -104,7 +104,8 @@ print(e['schedule'], e['run_count'])
 
     assert_success
     assert_output --partial "resumed: morning-brief"
-    assert_output --partial "Runs daily at 7am"
+    assert_output --partial "Schedule: 7am"
+    assert_output --partial "Next run: "
     assert_workflow_enabled "morning-brief"
     assert_workflow_not_paused "morning-brief"
 }
@@ -215,29 +216,33 @@ print(e['schedule'], e['run_count'])
     assert_success
 
     run cat "$AGENTS_MD"
-    assert_output --partial "- **morning-brief**: Morning briefing"
+    assert_output --partial "- **morning-brief** (7am): Morning briefing"
     refute_output --partial "**morning-brief** (paused"
 }
 
-@test "build_block: explains pause, resume and delete" {
+@test "build_block: points at pause, resume and delete" {
     setup_agents_md
+    create_custom_workflow "morning-brief" "☀️" "Morning briefing" "7am"
 
     run_clawflows sync-agent
     assert_success
 
     run cat "$AGENTS_MD"
-    assert_output --partial "### Pausing a Workflow"
-    assert_output --partial "clawflows pause <name>"
-    assert_output --partial "clawflows resume <name>"
-    assert_output --partial "clawflows delete <name> --yes"
+    assert_output --partial "pause, resume, delete"
+    assert_output --partial "paused\` = scheduled runs are off"
     refute_output --partial "clawflows enable"
     refute_output --partial "clawflows disable"
 }
 
-@test "scheduler.md: tells the scheduler to skip paused workflows" {
-    run cat "${TESTS_DIR}/../system/scheduler.md"
+@test "list: a paused workflow still shows its schedule" {
+    create_custom_workflow "morning-brief" "☀️" "Morning briefing" "7am"
+    enable_workflow "morning-brief"
+    pause_workflow "morning-brief"
 
-    assert_output --partial "Skip entries where \`paused\` is \`true\`"
+    run_clawflows list
+
+    assert_success
+    assert_line --regexp "morning-brief.*⏸ paused \\(7am\\)"
 }
 
 # ============================================================================

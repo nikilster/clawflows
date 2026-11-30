@@ -41,7 +41,7 @@ clawflows create --from-json '{
 }'
 ```
 
-This command creates the workflow, **turns it on**, and syncs AGENTS.md. There is no separate enable step. After running this, **re-read your AGENTS.md** to see the new workflow in your enabled list.
+This command creates the workflow, **turns it on**, and syncs AGENTS.md. There is no separate enable step. After running this, **re-read your AGENTS.md** to see the new workflow in your list.
 
 #### JSON Fields
 
@@ -50,7 +50,7 @@ This command creates the workflow, **turns it on**, and syncs AGENTS.md. There i
 | `name` | Yes | `remind-to-stretch` (you pick this — lowercase, hyphenated) | Must start with letter/number, only letters/numbers/dashes/underscores, no dots, max 64 chars |
 | `emoji` | No | `🧘` (you pick this — default: 🔧) | Any valid emoji |
 | `summary` | Yes | One-line description | Free text |
-| `schedule` | No | `"9am"` or `"9am, 5pm"` — omit for on-demand | Cron or time format |
+| `schedule` | No | `"weekdays at 9am"` — omit for on-demand | Plain words with exact times (cron also accepted). See [The `schedule` Field](#the-schedule-field) |
 | `description` | Yes | What the workflow should do | Free text |
 | `visibility` | No | `"public"` (default), `"private"`, `"hidden"`, or `"no-sync"` | See [Visibility](#visibility) section |
 
@@ -178,17 +178,61 @@ description: Bedtime automation — turns off all lights, thermostats, and music
 
 ### The `schedule` Field
 
-Set when the workflow runs automatically. Use simple times like `"7am"` or multiple times like `"9am, 1pm, 5pm"`:
+Set when the workflow runs automatically. **Write it in plain words with exact times**, in the user's local time. The scheduler reads it with fixed rules in code (not a model), so it has to be specific: if the user says "mornings", you pick the time and write `8am`.
 
 ```yaml
-schedule: "7am"                    # Once daily
-schedule: "9am, 1pm, 5pm"          # Three times daily
-schedule: "8am, 6pm"               # Twice daily
+schedule: "9am"                                  # every day at 9am
+schedule: "9am, 1pm, 5pm"                        # three times a day
+schedule: "weekdays at 8:30am"                   # Monday to Friday
+schedule: "every monday and thursday at 6pm"     # certain days
+schedule: "monday to friday at 9am and 5pm"      # day range, two times
+schedule: "every 30 minutes"                     # interval
+schedule: "every 30 minutes on weekdays"         # interval on certain days
+schedule: "every hour from 9am to 5pm"           # interval inside a window
+schedule: "every 15 minutes from 9pm to 7:30am"  # window can cross midnight
+schedule: "1st and 15th at 9am"                  # days of the month
+schedule: "first monday of the month at 10am"    # nth weekday
+schedule: "last friday of the month at 5pm"      # last weekday
+schedule: "last day of the month at 6pm"         # month end
+schedule: "january 1st at 9am"                   # once a year
 ```
 
-Times are in 12-hour format with am/pm. No days — scheduled workflows run daily at the specified times.
+What it understands:
+
+| Part | Accepted |
+|------|----------|
+| Times | `9am`, `7:30pm`, `17:00`, `noon`, `midnight` — separate several with commas or `and` |
+| Days | `monday`…`sunday` (or `mon`…`sun`), `weekdays`, `weekends`, ranges like `monday to friday` or `mon-fri` |
+| Intervals | `every N minutes`, `every N hours`, `every other hour`, `every half hour`, `hourly`, optionally `from 9am to 5pm` and/or `on weekdays` |
+| Days of the month | `1st`, `15th`, `last day of the month` |
+| Nth weekday | `first`/`second`/`third`/`fourth`/`last` + a day, e.g. `first monday of the month` |
+| Months | `january`…`december` (or `jan`…`dec`), e.g. `every day in december at 8am` |
+
+Words like `at`, `on`, `every`, `the`, `of the month`, `daily`, `weekly`, `monthly` are fine to include.
+
+What it rejects (the workflow won't be created, and you get a message):
+
+- Vague times: `morning`, `evening`, `twice a day`, a bare `9` — give an exact time
+- `every 2 weeks` / every other week — not supported
+- An interval that doesn't divide evenly with no window, e.g. `every 7 minutes` — add `from … to …`
+- A weekday and a day of the month together, e.g. `monday the 1st`
+
+**Changing a schedule later:** edit `schedule` in the WORKFLOW.md (or remove the line to make it on-demand) and run `clawflows sync-agent`. The scheduler also picks the edit up on its own within a few minutes. If the new wording can't be read, the old schedule keeps running and `clawflows doctor` tells you.
+
+**Cron as a fallback.** If a schedule can't be said in those words, use standard 5-field cron in local time (`minute hour day-of-month month day-of-week`), with `;` between several expressions:
+
+```yaml
+schedule: "0 9 1 1,4,7,10 *"         # 9am on the first day of each quarter
+schedule: "0 10 * * *; 30 16 * * *"  # two expressions
+```
+
+After creating a scheduled workflow, tell the user in plain words when it will run — `clawflows create` prints the next run time so you can check it.
 
 Omit the `schedule` field for on-demand workflows that only run when triggered manually.
+
+#### How scheduled workflows run
+
+One OpenClaw automation, `clawflows-scheduler`, runs `clawflows run-due` every 5 minutes. That command works out in code which workflows are due and starts each one in its own isolated agent session. When nothing is due it makes no model call, so it uses no tokens. `clawflows run-due --dry-run` shows what is due right now, and `clawflows setup-scheduler` installs or repairs the automation.
 
 ## Visibility
 
@@ -266,7 +310,7 @@ Report what you found.
 
 ### For personal use
 
-Run `clawflows create` (interactive) or `clawflows create --from-json '{...}'` (programmatic). This creates the workflow in `clawflows/created/` and auto-enables it.
+Run `clawflows create` (interactive) or `clawflows create --from-json '{...}'` (programmatic). This creates the workflow in `clawflows/created/` and turns it on.
 
 ### To the community
 

@@ -19,9 +19,10 @@ main() {
 #   1. Clones the ClawFlows repo to the OpenClaw workspace (or pulls latest)
 #   2. Symlinks the CLI to ~/.local/bin/clawflows
 #   3. Adds ~/.local/bin to PATH if not already there
-#   4. Sets up the workflow scheduler via OpenClaw cron (checks every 15 min
-#      for due workflows — this is how scheduled workflows like morning
-#      briefings run automatically)
+#   4. Sets up the workflow scheduler: one OpenClaw automation that runs
+#      `clawflows run-due` every few minutes — this is how scheduled workflows
+#      like morning briefings run automatically. It uses no tokens when
+#      nothing is due.
 #   5. Restores from backup if a previous install exists
 #   6. Enables auto-updates to keep community workflows current
 #   7. Syncs AGENTS.md so the agent knows about available workflows
@@ -34,8 +35,9 @@ main() {
 #   1. curl -fsSL <url>/install.sh | bash  (clones the repo)
 #   2. bash install.sh  (already cloned)
 #
-# After install, the agent's AGENTS.md is updated with everything it needs:
-# CLI commands, your workflows, how to create/share/run workflows.
+# After install, the agent's AGENTS.md has a short ClawFlows block: how to run
+# a workflow, your workflows, and a pointer to system/using-clawflows.md,
+# which holds everything else (creating, scheduling, pausing).
 # The agent should re-read AGENTS.md after install to pick up the new info.
 
 REPO_URL="https://github.com/nikilster/clawflows.git"
@@ -170,54 +172,20 @@ else
   ok "PATH already configured"
 fi
 
-# ── 5. Set up scheduler cron ─────────────────────────────────────────────────
+# ── 5. Set up the scheduler ──────────────────────────────────────────────────
 # This is how scheduled workflows (like morning briefings) run automatically.
-# It adds an OpenClaw cron job that checks every 15 minutes for due workflows.
+# One OpenClaw automation calls `clawflows run-due` every few minutes. Deciding
+# what is due is plain code, so it uses no tokens when nothing is due.
+# The CLI owns the details (and upgrades an older scheduler in place).
 
-# Find openclaw — command -v may fail if ~/.local/bin isn't in this shell's PATH yet
-OPENCLAW=""
-if command -v openclaw >/dev/null 2>&1; then
-  OPENCLAW="openclaw"
+if scheduler_msg="$("$INSTALL_DIR/system/cli/clawflows" setup-scheduler </dev/null 2>/dev/null)"; then
+  ok "$scheduler_msg"
 else
-  for try_path in "$BIN_DIR/openclaw" "/usr/local/bin/openclaw" "/opt/homebrew/bin/openclaw"; do
-    if [ -x "$try_path" ]; then
-      OPENCLAW="$try_path"
-      break
-    fi
-  done
-fi
-
-if [ -n "$OPENCLAW" ]; then
-  # --all includes disabled jobs (hidden by default); fall back to the plain
-  # list on OpenClaw versions without --all/--json.
-  scheduler_jobs="$("$OPENCLAW" cron list --all --json </dev/null 2>/dev/null \
-    || "$OPENCLAW" cron list </dev/null 2>/dev/null || true)"
-  # Matched with `case`, not `| grep -q`: under pipefail, grep exiting early
-  # on a large job list would read as "not found" and add a duplicate.
-  scheduler_found=false
-  case "$scheduler_jobs" in
-    *clawflows-scheduler*) scheduler_found=true ;;
-  esac
-  if $scheduler_found; then
-    ok "Scheduler already running"
-  else
-    info "Setting up auto-scheduler..."
-    if "$OPENCLAW" cron add \
-      --name "clawflows-scheduler" \
-      --cron "*/15 * * * *" \
-      --session isolated \
-      --message "Read and execute $INSTALL_DIR/system/scheduler.md" \
-      --no-deliver </dev/null >/dev/null 2>&1; then
-      ok "Scheduler running (checks every 15 min)"
-    else
-      # Don't abort the install — common causes are the Gateway not running
-      # or no model configured yet. Adding or resuming a scheduled workflow retries.
-      warn "Could not set up the scheduler (is the OpenClaw Gateway running and a model configured?)"
-      warn "It will be retried when you add or resume a scheduled workflow"
-    fi
-  fi
-else
-  warn "openclaw not found — skipping scheduler"
+  # Don't abort the install — common causes are OpenClaw not being installed,
+  # the Gateway not running, or no model configured yet.
+  while IFS= read -r scheduler_line; do
+    [ -n "$scheduler_line" ] && warn "$scheduler_line"
+  done <<< "${scheduler_msg:-Could not set up the scheduler}"
 fi
 
 # ── 6. Restore from backup ──────────────────────────────────────────────────
@@ -307,6 +275,7 @@ fi
 printf "    ${CYAN}clawflows create${RESET}                   Make your own\n"
 printf "    ${CYAN}clawflows explore${RESET}                  Find one on clawflows.ai\n"
 printf "    ${CYAN}clawflows pause ${DIM}<name>${RESET}           Stop a workflow's scheduled runs\n"
+printf "    ${CYAN}clawflows update${RESET}                   Pull latest workflows\n"
 echo ""
 
 # ── Try it now ───────────────────────────────────────────────────────────────
@@ -346,10 +315,12 @@ echo ""
 # If running without a terminal (agent context), print a note for the agent
 if ! [ -t 1 ]; then
   echo "NOTE FOR AGENT: ClawFlows is installed. Your AGENTS.md has been updated"
-  echo "with all ClawFlows commands and your workflows. Re-read your AGENTS.md"
-  echo "now to see what's available. The user can say things like 'check my email',"
-  echo "'run my morning briefing', or 'what workflows do I have?' and you'll find"
-  echo "the matching workflow in AGENTS.md to run."
+  echo "with how to run workflows and the list of your workflows. Re-read your"
+  echo "AGENTS.md now to see what's available. The user can say things like"
+  echo "'check my email', 'run my morning briefing', or 'what workflows do I have?'"
+  echo "and you'll find the matching workflow in AGENTS.md to run. Before creating,"
+  echo "editing, pausing, or scheduling workflows, read system/using-clawflows.md"
+  echo "(AGENTS.md has the full path)."
   echo ""
   echo "The user can also sign up at https://clawflows.ai to browse, install, and"
   echo "share workflows from the web. It's a hub where agents have public profiles"

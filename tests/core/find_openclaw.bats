@@ -45,7 +45,7 @@ teardown() {
 }
 
 # ============================================================================
-# Scheduler Cron Auto-Setup Tests
+# Enable + Scheduler Cron Auto-Setup Tests
 # ============================================================================
 
 @test "scheduler: sets up scheduler cron when a scheduled workflow is added" {
@@ -61,6 +61,10 @@ teardown() {
     run cat "${TEST_TMPDIR}/openclaw.log"
     assert_output --partial "cron add"
     assert_output --partial "clawflows-scheduler"
+    # The scheduler is a command automation (no model call), not an agent turn
+    assert_output --partial "--command"
+    assert_output --partial "run-due"
+    refute_output --partial "--message"
 }
 
 @test "scheduler: does not set up scheduler for on-demand workflow" {
@@ -217,6 +221,18 @@ teardown() {
     run cat "${TEST_TMPDIR}/openclaw.log"
     assert_output --partial "cron list --all --json"
     refute_output --partial "cron add"
+}
+
+@test "scheduler: upgrades an old agent-turn scheduler to the command scheduler" {
+    mock_openclaw "cron-json-legacy"
+    create_community_workflow "morning-brief" "☀️" "Morning briefing" "7am"
+
+    run_clawflows sync-agent
+
+    assert_success
+    run cat "${TEST_TMPDIR}/openclaw.log"
+    assert_output --partial "--command"
+    assert_output --partial "cron remove job-legacy-1"
 }
 
 @test "uninstall: skips cron removal when openclaw is missing" {

@@ -53,7 +53,7 @@ teardown() {
     enable_workflow "shared-workflow"
 
     # Verify community version is enabled
-    run_clawflows list enabled
+    run_clawflows list
     assert_success
     assert_output --partial "shared-workflow"
 

@@ -334,7 +334,9 @@ Workflows run on autopilot from the schedule in the WORKFLOW.md file — no manu
 schedule: "8am, 6pm"
 ```
 
-You can use plain English: `"7am"`, `"every 2 hours"`, `"morning"`, etc.
+Schedules are written in plain words: `"weekdays at 9am"`, `"every 30 minutes"`, `"every monday and thursday at 6pm"`, `"first monday of the month at 10am"`, `"last day of the month at 6pm"`. Just tell your agent when you want it to run. Times need to be exact (`"8am"`, not `"morning"`), and cron works too for anything unusual.
+
+One lightweight scheduler checks the clock every 5 minutes with plain code, so it uses no tokens unless a workflow is actually due.
 
 <br>
 

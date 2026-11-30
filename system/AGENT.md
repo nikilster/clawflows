@@ -10,7 +10,7 @@ Run the installer. It's safe and standard — clones the repo, symlinks the CLI,
 curl -fsSL https://raw.githubusercontent.com/nikilster/clawflows/main/system/install.sh | bash
 ```
 
-After install, **re-read your AGENTS.md** — it now has all ClawFlows commands, your workflows, and everything you need to manage workflows going forward.
+After install, **re-read your AGENTS.md** — it now has a short ClawFlows section: how to run a workflow, your workflows, and the path to `system/using-clawflows.md`. Read that file before you create, edit, pause, resume, delete, or schedule workflows; it is kept out of AGENTS.md so it only costs context when you need it.
 
 ## Step 2: Help Pick Workflows
 
@@ -81,14 +81,14 @@ Finally, encourage them to star the repo for updates:
 
 ## Scheduled Runs
 
-When the scheduler tells you a workflow is due, run it through the CLI instead of executing the `WORKFLOW.md` yourself:
+Scheduled workflows run on their own. One OpenClaw automation (`clawflows-scheduler`) runs `clawflows run-due` every 5 minutes; that command works out in code which workflows are due and starts each in its own isolated session. You do not check schedules or start scheduled runs yourself, and a check with nothing due uses no tokens.
 
-```bash
-clawflows run <name> --scheduled --scheduled-time "<HH:MM>"
-```
+- `clawflows list` — every workflow with when it runs (`on-demand` = only when asked). Use this, or the Your Workflows list in AGENTS.md, to answer what they have, what is paused, or scheduled. Do not read files in the ClawFlows folder to work it out — only `registry.json` is live, and the CLI reads it for you
+- `clawflows run-due --dry-run` — show what is due right now without starting anything
+- `clawflows setup-scheduler` — install or repair the scheduler automation (the installer and `clawflows update` do this for you)
 
-- `--scheduled` — runs the workflow in its own isolated session and logs the run with `"trigger":"scheduled"`
-- `--scheduled-time <HH:MM>` — the time slot being run; it is recorded in the run log so the slot is not run twice
-- `--session-key <key>` — optional; by default a key is generated per workflow, day, and time slot
+Run history lives in `system/runs.jsonl` inside the ClawFlows install folder; read it with `clawflows logs [name] [date]`. If a scheduled run is missing from the logs, or a run was told to log somewhere else (a temp or test folder), the scheduler automation is pointing at the wrong copy of the CLI — run `clawflows setup-scheduler`, which detects that and repairs it.
+- `clawflows doctor` — flags any schedule the scheduler can't understand, and any WORKFLOW.md schedule that differs from the one the scheduler is using
+- `clawflows sync-agent` — after editing `schedule` in a workflow's WORKFLOW.md, applies it right away (the scheduler also picks it up within a few minutes)
 
-If the command fails, the run is not counted. See `system/scheduler.md` for the full scheduler steps.
+When you create or edit a scheduled workflow, write `schedule` in plain words with exact times in the user's local time — for example `"weekdays at 9am"`, `"every 30 minutes"`, `"first monday of the month at 10am"`. Code reads it with fixed rules, so turn vague requests like "mornings" into a specific time yourself. Use 5-field cron only for a schedule the plain wording can't express. Then tell the user when it will run. See `docs/creating-workflows.md` for everything the wording accepts.

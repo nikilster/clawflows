@@ -38,6 +38,36 @@ teardown() {
     assert_output --partial "synced AGENTS.md"
 }
 
+@test "update: replaces an old long AGENTS.md block with the short one" {
+    mock_git "success"
+    cat > "$AGENTS_MD" << 'OLD'
+# My Agent
+
+<!-- clawflows:start -->
+## ClawFlows
+
+### Scheduled Workflows
+Old long instructions from a previous version.
+
+### References
+- old stuff
+<!-- clawflows:end -->
+
+My own notes below.
+OLD
+
+    run_clawflows update
+
+    assert_success
+    run cat "$AGENTS_MD"
+    refute_output --partial "### Scheduled Workflows"
+    refute_output --partial "Old long instructions"
+    assert_output --partial "system/using-clawflows.md"
+    # Everything outside the markers is left alone
+    assert_output --partial "# My Agent"
+    assert_output --partial "My own notes below."
+}
+
 @test "update: with offline/no network shows error" {
     mock_git "fail"
 
