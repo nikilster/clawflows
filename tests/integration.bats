@@ -5,6 +5,8 @@ load 'test_helper'
 
 setup() {
     setup_test_environment
+    # Never talk to the real gh (slow, and depends on the machine's login state)
+    mock_gh unauthenticated
 }
 
 teardown() {

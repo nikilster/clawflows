@@ -127,7 +127,9 @@ teardown() {
 }
 
 @test "create --from-json: with empty json fails" {
-    run_clawflows create --from-json ""
+    # Empty JSON falls back to reading stdin, so give it an empty one —
+    # otherwise this waits forever on whatever stdin the test run inherited
+    run_clawflows create --from-json "" < /dev/null
 
     assert_failure
     assert_output --partial "No JSON provided"

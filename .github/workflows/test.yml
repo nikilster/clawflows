@@ -16,13 +16,13 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Install BATS
+      - name: Install GNU parallel (lets BATS run tests in parallel)
         run: |
-          brew install bats-core
+          brew install parallel
 
       - name: Run tests
         run: |
-          ./tests/bats/bats-core/bin/bats tests/ --timing
+          ./tests/run_tests.sh
 
       - name: Upload test results
         if: always()

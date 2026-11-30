@@ -152,18 +152,26 @@ schedule="$(get_field "$wf_file" schedule)"
 Tests use [BATS](https://github.com/bats-core/bats-core) (Bash Automated Testing System). BATS libraries are vendored in `tests/bats/`.
 
 ```bash
-# Run all tests
-./tests/bats/bats-core/bin/bats tests/core/
+# Run all tests (in parallel if GNU parallel is installed: brew install parallel)
+./tests/run_tests.sh
 
-# Run a specific test file
+# Run a specific test file or directory (path relative to tests/)
+./tests/run_tests.sh core/find_openclaw.bats
+
+# Or call BATS directly
 ./tests/bats/bats-core/bin/bats tests/core/find_openclaw.bats
 ```
 
+Always use `run_tests.sh` for the full suite: `bats tests/` only runs the top-level `integration.bats`, and `bats -r tests/` also runs the vendored libraries' own tests. `JOBS=1 ./tests/run_tests.sh` forces a serial run.
+
+Test files run in parallel, so each test must stay inside its own `TEST_TMPDIR` — never touch the real `$HOME`, fixed ports, or real external CLIs (use `mock_openclaw`, `mock_gh`, `hide_gh`, `mock_git`).
+
 ### Writing Tests
-- Test files go in `tests/core/` with a `.bats` extension
+- Test files go in a subdirectory of `tests/` (usually `tests/core/`) with a `.bats` extension
 - Load the shared helper: `load '../test_helper'`
+- Keep per-test setup cheap: `test_helper.bash` and `setup()` run once for *every* test, so each extra subprocess there is multiplied by ~270
 - Call `setup_test_environment` in `setup()` and `teardown_test_environment` in `teardown()`
-- Use helpers from `tests/test_helper.bash`: `create_community_workflow`, `enable_workflow`, `run_clawflows`, `mock_openclaw`, `create_test_backup`, etc.
+- Use helpers from `tests/test_helper.bash`: `create_community_workflow`, `enable_workflow`, `run_clawflows`, `mock_openclaw`, `mock_gh`, `create_test_backup`, etc.
 - Use `assert_success`, `assert_failure`, `assert_output --partial`, `refute_output --partial` from bats-assert
 
 Bash strict mode (`set -euo pipefail`) catches most errors immediately.

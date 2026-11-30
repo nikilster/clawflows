@@ -4,8 +4,14 @@
 
 # Load BATS support libraries
 TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-load "${TESTS_DIR}/bats/bats-support/load"
-load "${TESTS_DIR}/bats/bats-assert/load"
+# BATS re-sources this file for every single test, so loading has to be cheap.
+# The libraries' own load.bash files fork a `dirname` per source file (~16 forks
+# per test); sourcing the src files directly does the same thing with none.
+for _lib_src in "${TESTS_DIR}"/bats/bats-support/src/*.bash "${TESTS_DIR}"/bats/bats-assert/src/*.bash; do
+    # shellcheck disable=SC1090
+    source "$_lib_src"
+done
+unset _lib_src
 
 # Path to the real CLI (for reference, not used directly in isolated tests)
 REAL_CLI="${TESTS_DIR}/../system/cli/clawflows"
@@ -31,18 +37,15 @@ setup_test_environment() {
     export ENABLED_DIR="${CLAWFLOWS_DIR}/workflows/enabled"
 
     # Create directory structure
-    mkdir -p "$CUSTOM_DIR"
-    mkdir -p "$COMMUNITY_DIR"
-    mkdir -p "$ENABLED_DIR"
-    mkdir -p "$BACKUP_DIR"
-    mkdir -p "${CLAWFLOWS_DIR}/system/cli"
-    mkdir -p "${CLAWFLOWS_DIR}/community-submissions"
+    # Create directory structure (one mkdir: setup runs before every test)
+    mkdir -p "$CUSTOM_DIR" "$COMMUNITY_DIR" "$ENABLED_DIR" "$BACKUP_DIR" \
+        "${CLAWFLOWS_DIR}/system/cli" "${CLAWFLOWS_DIR}/community-submissions"
 
     # Create a modified CLI that uses our test paths
     create_test_cli
 
     # Create empty AGENTS.md
-    touch "$AGENTS_MD"
+    : > "$AGENTS_MD"
 }
 
 # teardown_test_environment cleans up after tests
@@ -55,11 +58,31 @@ teardown_test_environment() {
     fi
 }
 
+# _test_cli_body prints the path of the real CLI minus its config section.
+# It is extracted once per bats run and shared by every test (the body is the
+# same for all of them; only the path overrides in the wrapper differ).
+_test_cli_body() {
+    local body="${BATS_RUN_TMPDIR:-${TEST_TMPDIR}}/clawflows-cli-body.bash"
+    if [[ ! -f "$body" ]]; then
+        # Start from _find_openclaw (before Helpers) so tests get the openclaw lookup.
+        # Write to a private file then rename, so parallel tests never see a partial body.
+        awk '
+            /^# ── Find openclaw/ { found=1 }
+            found { print }
+        ' "$REAL_CLI" > "${body}.$$"
+        mv -f "${body}.$$" "$body"
+    fi
+    printf '%s' "$body"
+}
+
 # create_test_cli creates a CLI wrapper that uses test paths
 create_test_cli() {
     export TEST_CLI="${CLAWFLOWS_DIR}/system/cli/clawflows"
 
-    # Create a wrapper script that sets our test paths then sources the real CLI
+    local body
+    body="$(_test_cli_body)"
+
+    # A small wrapper that sets our test paths, then sources the shared CLI body
     cat > "$TEST_CLI" << EOF
 #!/usr/bin/env bash
 set -euo pipefail
@@ -77,14 +100,8 @@ BIN_TARGET="\$HOME/.local/bin/clawflows"
 START_MARKER="<!-- clawflows:start -->"
 END_MARKER="<!-- clawflows:end -->"
 
+source "${body}"
 EOF
-
-    # Append the real CLI, skipping the config section
-    # Start from _find_openclaw (before Helpers) so tests get the openclaw lookup
-    awk '
-        /^# ── Find openclaw/ { found=1 }
-        found { print }
-    ' "$REAL_CLI" >> "$TEST_CLI"
 
     chmod +x "$TEST_CLI"
 }
@@ -474,6 +491,30 @@ EOF
 
     chmod +x "${TEST_TMPDIR}/bin/openclaw"
     export OPENCLAW_CMD="${TEST_TMPDIR}/bin/openclaw"
+}
+
+# mock_gh puts a fake gh first in PATH so tests never hit the real gh / network.
+# Usage: mock_gh [unauthenticated]   (the only behavior so far: `gh auth status` fails)
+mock_gh() {
+    mkdir -p "${TEST_TMPDIR}/bin"
+    cat > "${TEST_TMPDIR}/bin/gh" << 'EOF'
+#!/bin/bash
+exit 1
+EOF
+    chmod +x "${TEST_TMPDIR}/bin/gh"
+    export PATH="${TEST_TMPDIR}/bin:${PATH}"
+}
+
+# hide_gh removes every PATH entry that contains a gh executable,
+# so the CLI takes its "gh CLI not found" path.
+hide_gh() {
+    local new_path="" dir
+    local IFS=':'
+    for dir in $PATH; do
+        [[ -x "${dir}/gh" ]] && continue
+        new_path="${new_path:+${new_path}:}${dir}"
+    done
+    export PATH="$new_path"
 }
 
 # mock_editor creates a fake editor that just touches the file

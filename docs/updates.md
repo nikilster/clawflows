@@ -1,5 +1,11 @@
 # Updates
 
+## Mon, Nov 30
+
+- 🏎️ **Tests go ZOOM** — The full suite went from ~45s to ~11s! Test files now run in parallel (`brew install parallel`), and per-test setup stopped peeling the same banana 270 times (the CLI copy is built once per run, helper libs load without a pile of forks). Run it all with `./tests/run_tests.sh` 🍌💨
+- 🕵️ **CI was only running 7 of 271 tests** — `bats tests/` isn't recursive, so most of the banana bunch never got checked. `run_tests.sh` and CI now run every directory. Bello, real coverage!
+- 🧪 `submit` tests no longer call the real `gh` (new `mock_gh` / `hide_gh` helpers), a stale "Next steps" test got un-staled, and the empty-JSON test can't hang waiting on your keyboard anymore.
+
 ## Sun, Nov 29
 
 - 🧹 **Uninstall actually removes the scheduler now** — Tested against OpenClaw 2026.11.11 and found `clawflows uninstall` was shouting "Removed scheduler cron" while the job sat there munching bananas every 15 minutes. New OpenClaw removes automations by id (`cron rm <id>`), not `--name`, so we now look the id up first and only say "Removed" when it's really gone. No more ghost bananas 🍌👻

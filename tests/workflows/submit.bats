@@ -5,6 +5,8 @@ load '../test_helper'
 
 setup() {
     setup_test_environment
+    # Never talk to the real gh (slow, and depends on the machine's login state)
+    mock_gh unauthenticated
 }
 
 teardown() {
@@ -87,15 +89,27 @@ EOF
 # Output Tests
 # ============================================================================
 
-@test "submit: shows next steps" {
+@test "submit: shows manual steps when gh is not installed" {
+    create_custom_workflow "my-custom" "🏠" "My custom workflow"
+    hide_gh
+
+    run_clawflows submit my-custom
+
+    assert_success
+    assert_output --partial "gh CLI not found"
+    assert_output --partial "Manual steps"
+    assert_output --partial "Fork this repo"
+    assert_output --partial "git add"
+    assert_output --partial "git commit"
+    assert_output --partial "Open a PR"
+}
+
+@test "submit: asks for gh login when gh is not authenticated" {
     create_custom_workflow "my-custom" "🏠" "My custom workflow"
 
     run_clawflows submit my-custom
 
     assert_success
-    assert_output --partial "Next steps"
-    assert_output --partial "Fork this repo"
-    assert_output --partial "git add"
-    assert_output --partial "git commit"
-    assert_output --partial "pull request"
+    assert_output --partial "Workflow copied to community-submissions/"
+    assert_output --partial "gh CLI not authenticated"
 }
