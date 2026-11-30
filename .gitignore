@@ -1,6 +1,12 @@
-workflows/enabled/*
-!workflows/enabled/.gitkeep
-workflows/available/custom/*
-!workflows/available/custom/.gitkeep
+clawflows/created/*
+!clawflows/created/.gitkeep
+clawflows/community/*
+!clawflows/community/.gitkeep
+clawflows/registry.json
+clawflows/clawflows.json*
 system/runs/
-system/.dashboard-state
+system/runs.jsonl
+system/scheduler-state.json
+system/scheduler.log
+.vercel
+clawflows/.pause-migrated

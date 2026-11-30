@@ -31,7 +31,7 @@ teardown() {
     run_clawflows share check-weather
 
     assert_success
-    assert_output --partial "clawflows enable check-weather"
+    refute_output --partial "clawflows enable"
     assert_output --partial "curl -fsSL"
 }
 
@@ -69,7 +69,7 @@ teardown() {
 }
 
 @test "share: custom takes priority over community" {
-    create_community_workflow "test-wf" "🌍" "Community version"
+    create_community_workflow "test-wf" "🌍" "Installed version"
     create_custom_workflow "test-wf" "🏠" "Custom version"
 
     run_clawflows share test-wf
@@ -87,5 +87,4 @@ teardown() {
     assert_success
     assert_output --partial "no-emoji-wf"
     assert_output --partial "No emoji here"
-    assert_output --partial "clawflows enable no-emoji-wf"
 }

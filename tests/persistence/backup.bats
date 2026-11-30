@@ -45,17 +45,17 @@ teardown() {
     extract_dir=$(mktemp -d)
     tar -xzf "$backup_file" -C "$extract_dir"
 
-    assert [ -d "${extract_dir}/custom/my-custom" ]
-    assert [ -f "${extract_dir}/custom/my-custom/WORKFLOW.md" ]
+    assert [ -d "${extract_dir}/created/my-custom" ]
+    assert [ -f "${extract_dir}/created/my-custom/WORKFLOW.md" ]
 
     rm -rf "$extract_dir"
 }
 
 @test "backup: includes enabled list" {
     create_custom_workflow "custom-a" "🅰️" "Custom A"
-    create_community_workflow "comm-b" "🅱️" "Community B"
+    create_community_workflow "inst-b" "🅱️" "Installed B"
     enable_workflow "custom-a"
-    enable_workflow "comm-b"
+    enable_workflow "inst-b"
 
     run_clawflows backup
 
@@ -70,14 +70,14 @@ teardown() {
     assert [ -f "${extract_dir}/enabled-workflows.txt" ]
     run cat "${extract_dir}/enabled-workflows.txt"
     assert_output --partial "custom-a"
-    assert_output --partial "comm-b"
+    assert_output --partial "inst-b"
 
     rm -rf "$extract_dir"
 }
 
 @test "backup: excludes .gitkeep files" {
     create_custom_workflow "my-custom" "🏠" "Custom workflow"
-    touch "${CUSTOM_DIR}/.gitkeep"
+    touch "${CREATED_DIR}/.gitkeep"
 
     run_clawflows backup
 
@@ -90,7 +90,7 @@ teardown() {
     tar -xzf "$backup_file" -C "$extract_dir"
 
     # Should NOT contain .gitkeep
-    assert [ ! -f "${extract_dir}/custom/.gitkeep" ]
+    assert [ ! -f "${extract_dir}/created/.gitkeep" ]
 
     rm -rf "$extract_dir"
 }
@@ -109,7 +109,7 @@ teardown() {
     run_clawflows backup
 
     assert_success
-    assert_output --partial "Custom workflows: 0"
+    assert_output --partial "Created workflows: 0"
 }
 
 @test "backup: creates BACKUP_DIR if missing" {
@@ -125,15 +125,15 @@ teardown() {
 @test "backup: shows correct counts" {
     create_custom_workflow "custom-1" "1️⃣" "Custom 1"
     create_custom_workflow "custom-2" "2️⃣" "Custom 2"
-    create_community_workflow "comm-1" "🌍" "Community 1"
+    create_community_workflow "inst-1" "🌍" "Installed 1"
     enable_workflow "custom-1"
-    enable_workflow "comm-1"
+    enable_workflow "inst-1"
 
     run_clawflows backup
 
     assert_success
-    assert_output --partial "Custom workflows: 2"
-    assert_output --partial "Enabled workflows: 2"
+    assert_output --partial "Created workflows: 2"
+    assert_output --partial "Workflows: 3"
 }
 
 @test "backup: timestamp format in filename" {

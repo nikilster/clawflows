@@ -15,39 +15,36 @@ teardown() {
 # Full Lifecycle Tests
 # ============================================================================
 
-@test "lifecycle: create -> enable -> run -> disable" {
+@test "lifecycle: create -> run -> pause -> resume -> delete" {
     mock_openclaw "missing"
 
     # Create a workflow via JSON
     local json='{"name": "lifecycle-test", "summary": "Lifecycle test", "description": "Test the full lifecycle"}'
     run_clawflows create --from-json "$json"
     assert_success
-    assert_output --partial "lifecycle-test enabled"
+    assert_output --partial "lifecycle-test is on"
 
-    # Verify it's enabled
-    run_clawflows list enabled
+    # It's in the list, not paused
+    run_clawflows list
     assert_success
     assert_output --partial "lifecycle-test"
+    refute_output --partial "paused"
 
     # Run it (fallback mode)
     run_clawflows run lifecycle-test
     assert_success
     assert_output --partial "Workflow ready"
 
-    # Disable it
-    run_clawflows disable lifecycle-test
+    # Delete it
+    run_clawflows delete lifecycle-test --yes
     assert_success
-    assert_output --partial "disabled: lifecycle-test"
 
-    # Verify it's no longer enabled
-    run_clawflows list enabled
+    # It's gone from the list, the registry, and disk
+    run_clawflows list
     assert_success
     refute_output --partial "lifecycle-test"
-
-    # But it should still be available
-    run_clawflows list available
-    assert_success
-    assert_output --partial "lifecycle-test"
+    assert_workflow_not_enabled "lifecycle-test"
+    assert [ ! -d "${CREATED_DIR}/lifecycle-test" ]
 }
 
 @test "lifecycle: custom overrides community by name" {
@@ -56,22 +53,19 @@ teardown() {
     enable_workflow "shared-workflow"
 
     # Verify community version is enabled
-    run_clawflows list enabled
+    run_clawflows list
     assert_success
-    assert_output --partial "Community version"
+    assert_output --partial "shared-workflow"
 
     # Edit to create custom version
     run_clawflows edit shared-workflow
     assert_success
-    assert_output --partial "copied to custom"
+    assert_output --partial "copied to created"
 
     # Custom should now shadow community
-    run_clawflows list available
+    run_clawflows list
     assert_success
-    # Only one version should appear (custom shadows community)
-    local count
-    count=$(echo "$output" | grep -c "shared-workflow" || true)
-    [[ "$count" -le 2 ]]  # Could appear in enabled and available sections
+    assert_output --partial "shared-workflow"
 }
 
 @test "lifecycle: backup -> delete custom -> restore" {
@@ -87,8 +81,8 @@ teardown() {
     assert [ -f "${BACKUP_DIR}/pre-delete-backup.tar.gz" ]
 
     # Delete the custom workflow
-    rm -rf "${CUSTOM_DIR}/precious-workflow"
-    run_clawflows disable precious-workflow
+    run_clawflows delete precious-workflow --yes
+    assert_success
 
     # Verify it's gone
     run_clawflows list
@@ -99,27 +93,18 @@ teardown() {
     assert_success
     assert_output --partial "Restored 1"
 
-    # Verify it's back and re-enabled
-    assert [ -d "${CUSTOM_DIR}/precious-workflow" ]
-    assert [ -L "${ENABLED_DIR}/precious-workflow" ]
+    # Verify it's back
+    assert [ -d "${CREATED_DIR}/precious-workflow" ]
 }
 
-@test "lifecycle: multiple workflows enabled" {
-    # Create several workflows
+@test "lifecycle: multiple workflows are all on" {
+    # Create community workflows
     create_community_workflow "workflow-1" "1️⃣" "First workflow"
     create_community_workflow "workflow-2" "2️⃣" "Second workflow"
     create_custom_workflow "workflow-3" "3️⃣" "Third workflow"
 
-    # Enable all
-    run_clawflows enable workflow-1
-    assert_success
-    run_clawflows enable workflow-2
-    assert_success
-    run_clawflows enable workflow-3
-    assert_success
-
-    # Verify all enabled
-    run_clawflows list enabled
+    # No enable step — having them is enough
+    run_clawflows list
     assert_success
     assert_output --partial "workflow-1"
     assert_output --partial "workflow-2"
@@ -135,41 +120,22 @@ teardown() {
     assert_output --partial "workflow-3"
 }
 
-@test "lifecycle: submit workflow to community" {
-    # Create custom workflow
-    create_custom_workflow "shareable-workflow" "🎁" "A workflow to share"
-
-    # Validate it first
-    run_clawflows validate shareable-workflow
-    assert_success
-
-    # Submit it
-    run_clawflows submit shareable-workflow
-    assert_success
-    assert_output --partial "community-submissions"
-
-    # Verify it was copied
-    assert [ -d "${CLAWFLOWS_DIR}/community-submissions/shareable-workflow" ]
-    assert [ -f "${CLAWFLOWS_DIR}/community-submissions/shareable-workflow/WORKFLOW.md" ]
-}
-
 # ============================================================================
 # Error Recovery Tests
 # ============================================================================
 
-@test "recovery: enable after disable" {
-    create_community_workflow "toggle-workflow" "🔄" "Toggle test"
+@test "recovery: resume after pause" {
+    create_community_workflow "toggle-workflow" "🔄" "Toggle test" "9am"
 
-    run_clawflows enable toggle-workflow
+    run_clawflows pause toggle-workflow
+    assert_success
+    assert_workflow_paused "toggle-workflow"
+
+    run_clawflows resume toggle-workflow
     assert_success
 
-    run_clawflows disable toggle-workflow
-    assert_success
-
-    run_clawflows enable toggle-workflow
-    assert_success
-
-    assert [ -L "${ENABLED_DIR}/toggle-workflow" ]
+    assert_workflow_enabled "toggle-workflow"
+    assert_workflow_not_paused "toggle-workflow"
 }
 
 @test "recovery: workflow still works after backup/restore cycle" {

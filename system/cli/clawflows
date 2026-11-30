@@ -18,10 +18,9 @@ _oc_workspace="${_oc_workspace:-$HOME/.openclaw/workspace}"
 
 AGENTS_MD="${AGENTS_MD:-$_oc_workspace/AGENTS.md}"
 BACKUP_DIR="${BACKUP_DIR:-$_oc_workspace/clawflows-backups}"
-COMMUNITY_DIR="$CLAWFLOWS_DIR/workflows/available/community"
-CUSTOM_DIR="$CLAWFLOWS_DIR/workflows/available/custom"
-ENABLED_DIR="$CLAWFLOWS_DIR/workflows/enabled"
-SUBMISSIONS_DIR="$CLAWFLOWS_DIR/community-submissions"
+CREATED_DIR="$CLAWFLOWS_DIR/clawflows/created"
+COMMUNITY_DIR="$CLAWFLOWS_DIR/clawflows/community"
+CLAWFLOWS_JSON="$CLAWFLOWS_DIR/clawflows/registry.json"
 BIN_TARGET="$HOME/.local/bin/clawflows"
 
 START_MARKER="<!-- clawflows:start -->"
@@ -46,35 +45,830 @@ _find_openclaw() {
   done
 }
 
-# ── Scheduler cron removal ──────────────────────────────────────────────────
-# Current OpenClaw removes jobs by id (`cron rm <id>`), so look the id up by
-# name first. Returns 0 if the scheduler is gone afterwards (or never existed).
-_scheduler_cron_ids() {
-  local oc="$1"
-  # JSON output: split into one token per line, remember the last "id" seen,
-  # print it when the matching "name" shows up.
-  "$oc" cron list --json </dev/null 2>/dev/null | tr ',{}' '\n\n\n' | awk '
-    /"id"[[:space:]]*:/ { id=$0; sub(/.*"id"[[:space:]]*:[[:space:]]*"/, "", id); sub(/".*/, "", id) }
-    /"name"[[:space:]]*:[[:space:]]*"clawflows-scheduler"/ { if (id != "") print id }
-  ' || true
+# ── Schedule engine ─────────────────────────────────────────────────────────
+# Decides in code (no model call) what a schedule means and what is due.
+# A schedule is either standard 5-field cron ("0 9,13,17 * * *"; several
+# expressions separated by ";") or the simple wording older workflows use
+# ("9am, 5pm", "monday 8am", "1st 9am", "every 15 minutes from 9pm to 7:30am").
+#
+#   _schedule_engine normalize <schedule>      print one cron expression per line
+#   _schedule_engine next <schedule> [now]     print the next fire time
+#   _schedule_engine due <registry> <state> <now|-> <dry:0|1>
+#                                              print "name<TAB>HH:MM" per due workflow
+_schedule_engine() {
+  python3 - "$@" <<'SCHEDULE_PY'
+import json, os, re, sys
+from datetime import datetime, timedelta
+
+DOW = {"sun": 0, "mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5, "sat": 6}
+MONTHS = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+          "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12}
+LOOKBACK_MINUTES = 60
+
+
+class ScheduleError(ValueError):
+    pass
+
+
+# ── cron ──────────────────────────────────────────────────────────────────
+def _num(text, names):
+    if names and text[:3].lower() in names and text.isalpha():
+        return names[text[:3].lower()]
+    if not text.isdigit():
+        raise ScheduleError("bad value '%s'" % text)
+    return int(text)
+
+
+def _field(text, lo, hi, names=None):
+    out = set()
+    for part in text.split(","):
+        step = 1
+        if "/" in part:
+            part, raw = part.split("/", 1)
+            if not raw.isdigit() or int(raw) < 1:
+                raise ScheduleError("bad step '%s'" % raw)
+            step = int(raw)
+            stepped = True
+        else:
+            stepped = False
+        if part == "*":
+            start, end = lo, hi
+        elif "-" in part:
+            x, y = part.split("-", 1)
+            start, end = _num(x, names), _num(y, names)
+        else:
+            start = _num(part, names)
+            end = hi if stepped else start
+        if not (lo <= start <= end <= hi):
+            raise ScheduleError("'%s' is outside %d-%d" % (text, lo, hi))
+        out.update(range(start, end + 1, step))
+    return out
+
+
+def _dom_field(text):
+    """Day-of-month field; 'L' means the last day of the month."""
+    parts = text.split(",")
+    last = "L" in parts
+    rest = [p for p in parts if p != "L"]
+    return (_field(",".join(rest), 1, 31) if rest else set()), last
+
+
+def _dow_field(text):
+    """Day-of-week field; 'd#n' is the nth weekday of the month, 'dL' the last."""
+    plain, nth, last = [], [], []
+    for part in text.split(","):
+        m = re.match(r"^(\w+)#([1-5])$", part)
+        if m:
+            nth.append((_num(m.group(1), DOW) % 7, int(m.group(2))))
+            continue
+        m = re.match(r"^(\w+?)L$", part)
+        if m:
+            last.append(_num(m.group(1), DOW) % 7)
+            continue
+        plain.append(part)
+    days = _field(",".join(plain), 0, 7, DOW) if plain else set()
+    if 7 in days:
+        days.discard(7)
+        days.add(0)
+    for day, _n in nth:
+        if not 0 <= day <= 6:
+            raise ScheduleError("bad weekday in '%s'" % text)
+    return days, nth, last
+
+
+def parse_cron(line):
+    parts = line.split()
+    if len(parts) != 5:
+        raise ScheduleError("cron needs 5 fields (minute hour day-of-month month day-of-week), got %d in '%s'" % (len(parts), line))
+    try:
+        dom, dom_last = _dom_field(parts[2])
+        dow, dow_nth, dow_last = _dow_field(parts[4])
+        return {
+            "minute": _field(parts[0], 0, 59),
+            "hour": _field(parts[1], 0, 23),
+            "dom": dom, "dom_last": dom_last,
+            "month": _field(parts[3], 1, 12, MONTHS),
+            "dow": dow, "dow_nth": dow_nth, "dow_last": dow_last,
+            "dom_any": parts[2].startswith("*"),
+            "dow_any": parts[4].startswith("*"),
+        }
+    except ScheduleError as exc:
+        raise ScheduleError("invalid cron '%s': %s" % (line, exc))
+
+
+def _month_length(dt):
+    nxt = (dt.replace(day=28) + timedelta(days=4)).replace(day=1)
+    return (nxt - timedelta(days=1)).day
+
+
+def day_matches(c, dt):
+    if dt.month not in c["month"]:
+        return False
+    length = _month_length(dt)
+    weekday = (dt.weekday() + 1) % 7
+    dom_ok = dt.day in c["dom"] or (c["dom_last"] and dt.day == length)
+    dow_ok = (weekday in c["dow"]
+              or any(weekday == d and (dt.day - 1) // 7 + 1 == n for d, n in c["dow_nth"])
+              or any(weekday == d and dt.day + 7 > length for d in c["dow_last"]))
+    if c["dom_any"] and c["dow_any"]:
+        return True
+    if c["dom_any"]:
+        return dow_ok
+    if c["dow_any"]:
+        return dom_ok
+    return dom_ok or dow_ok  # standard cron: either restricted field may match
+
+
+def matches(c, dt):
+    return dt.minute in c["minute"] and dt.hour in c["hour"] and day_matches(c, dt)
+
+
+def looks_like_cron(text):
+    for line in text.split(";"):
+        parts = line.split()
+        if len(parts) != 5:
+            return False
+        if not all(re.match(r"^[\d*/,\-]+$", f) for f in parts[:2]):
+            return False
+        if not re.match(r"^[\d*/,\-L]+$", parts[2]):
+            return False
+    return True
+
+
+# ── simple wording ────────────────────────────────────────────────────────
+# Plain-English schedules, read with fixed rules (never a model). Examples:
+#   9am, 5pm                              weekdays at 9am and 5pm
+#   monday to friday 8:30am               every monday and thursday at 6pm
+#   every 30 minutes on weekdays          every hour from 9am to 5pm
+#   1st and 15th at 9am                   first monday of the month at 10am
+#   last friday of the month at 5pm       last day of the month at 6pm
+#   january 1st at 9am                    every day in december at 8am
+DAY_NAMES = [
+    ("sun", ("sunday", "sundays", "sun")),
+    ("mon", ("monday", "mondays", "mon")),
+    ("tue", ("tuesday", "tuesdays", "tue", "tues")),
+    ("wed", ("wednesday", "wednesdays", "wed")),
+    ("thu", ("thursday", "thursdays", "thu", "thur", "thurs")),
+    ("fri", ("friday", "fridays", "fri")),
+    ("sat", ("saturday", "saturdays", "sat")),
+]
+DAY_WORDS = {}
+for _index, (_key, _names) in enumerate(DAY_NAMES):
+    for _name in _names:
+        DAY_WORDS[_name] = [_index]
+DAY_WORDS.update({"weekdays": [1, 2, 3, 4, 5], "weekday": [1, 2, 3, 4, 5],
+                  "weekends": [0, 6], "weekend": [0, 6]})
+SINGLE_DAYS = dict((name, days[0]) for name, days in DAY_WORDS.items() if len(days) == 1)
+MONTH_WORDS = {}
+for _i, _full in enumerate(["january", "february", "march", "april", "may", "june", "july",
+                            "august", "september", "october", "november", "december"]):
+    MONTH_WORDS[_full] = _i + 1
+    MONTH_WORDS[_full[:3]] = _i + 1
+MONTH_WORDS["sept"] = 9
+ORDINAL_WORDS = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5}
+FILLER = {"at", "on", "every", "each", "daily", "day", "days", "everyday", "the", "of", "in",
+          "month", "months", "week", "weeks", "year"}
+TIME_RE = re.compile(r"^(\d{1,2})(?::(\d{2}))?(am|pm)?$")
+_DAY_ALT = "|".join(sorted(SINGLE_DAYS, key=len, reverse=True))
+DAY_RANGE_RE = re.compile(r"\b(%s)\s*(?:-|to|through|thru)\s*(%s)\b" % (_DAY_ALT, _DAY_ALT))
+INTERVAL_RE = re.compile(
+    r"^(?:every\s+(?:(\d+)\s+|(other)\s+|(half)\s+(?:an?\s+)?)?(minutes?|mins?|hours?|hrs?)|(hourly))"
+    r"(?:\s+from\s+(\S+)\s+(?:to|until|till)\s+(\S+))?$")
+
+
+def parse_time(token):
+    if token == "noon":
+        return 12, 0
+    if token == "midnight":
+        return 0, 0
+    m = TIME_RE.match(token)
+    if not m:
+        return None
+    hour, minute, half = int(m.group(1)), int(m.group(2) or 0), m.group(3)
+    if half:
+        if not 1 <= hour <= 12:
+            return None
+        hour = hour % 12 + (12 if half == "pm" else 0)
+    elif m.group(2) is None:
+        return None  # a bare "9" is ambiguous; require am/pm or HH:MM
+    if hour > 23 or minute > 59:
+        return None
+    return hour, minute
+
+
+def _lines_from_times(times, dom="*", dow="*", month="*"):
+    """times: set of (hour, minute) -> compact cron lines."""
+    by_hour = {}
+    for hour, minute in times:
+        by_hour.setdefault(hour, set()).add(minute)
+    groups = {}
+    for hour, minutes in by_hour.items():
+        groups.setdefault(tuple(sorted(minutes)), []).append(hour)
+    lines = []
+    for minutes, hours in sorted(groups.items(), key=lambda kv: min(kv[1])):
+        lines.append("%s %s %s %s %s" % (
+            ",".join(map(str, minutes)), ",".join(map(str, sorted(hours))), dom, month, dow))
+    return lines
+
+
+def _expand_day_ranges(text):
+    def expand(m):
+        start, end = SINGLE_DAYS[m.group(1)], SINGLE_DAYS[m.group(2)]
+        days, day = [], start
+        while True:
+            days.append(DAY_NAMES[day][0])
+            if day == end:
+                break
+            day = (day + 1) % 7
+        return " ".join(days)
+    return DAY_RANGE_RE.sub(expand, text)
+
+
+def parse_interval(text):
+    """'every 30 minutes [from 9am to 5pm] [on weekdays]' -> cron lines, or None."""
+    if not re.match(r"^(every\s+((\d+|other|half)\s+)?(an?\s+)?(minutes?|mins?|hours?|hrs?)|hourly)\b", text):
+        return None
+    text = re.sub(r"\bbetween\s+(\S+)\s+and\s+(\S+)", r"from \1 to \2", text)
+    days, kept = [], []
+    for token in text.replace(",", " ").split():
+        if token in DAY_WORDS:
+            days.extend(DAY_WORDS[token])
+        elif token in ("on", "and", "&") and (days or kept[-1:] != ["from"]):
+            continue
+        else:
+            kept.append(token)
+    m = INTERVAL_RE.match(" ".join(kept))
+    if not m:
+        raise ScheduleError("could not understand the interval '%s'" % text)
+    unit_minutes = 60 if (m.group(5) or m.group(4).startswith("h")) else 1
+    if m.group(5):
+        step = 60
+    elif m.group(3):
+        if unit_minutes != 60:
+            raise ScheduleError("'half' only works with hours")
+        step = 30
+    else:
+        step = (2 if m.group(2) else int(m.group(1) or 1)) * unit_minutes
+    if step < 1:
+        raise ScheduleError("interval must be at least 1 minute")
+    dow = ",".join(map(str, sorted(set(days)))) if days else "*"
+    if m.group(6) is None:
+        if step < 60:
+            if 60 % step:
+                raise ScheduleError("'every %d minutes' does not divide an hour evenly; add a window (from 9am to 5pm) or use cron" % step)
+            return ["%s * * * %s" % ("*/%d" % step if step > 1 else "*", dow)]
+        if step % 60 or 24 % (step // 60):
+            raise ScheduleError("that interval does not divide a day evenly; add a window (from 9am to 5pm) or use cron")
+        hours = step // 60
+        return ["0 %s * * %s" % ("*" if hours == 1 else "*/%d" % hours, dow)]
+    start, end = parse_time(m.group(6)), parse_time(m.group(7))
+    if not start or not end:
+        raise ScheduleError("could not read the time window in '%s'" % text)
+    begin = start[0] * 60 + start[1]
+    finish = end[0] * 60 + end[1]
+    if finish <= begin:
+        finish += 24 * 60  # window crosses midnight
+    times = set()
+    t = begin
+    while t <= finish:
+        times.add(((t // 60) % 24, t % 60))
+        t += step
+    return _lines_from_times(times, "*", dow)
+
+
+def _empty_spec():
+    return {"days": [], "nth": [], "doms": [], "last_dom": False, "months": []}
+
+
+def _spec_given(spec):
+    return bool(spec["days"] or spec["nth"] or spec["doms"] or spec["last_dom"] or spec["months"])
+
+
+def _spec_fields(spec):
+    has_dow = bool(spec["days"] or spec["nth"])
+    has_dom = bool(spec["doms"] or spec["last_dom"])
+    if has_dow and has_dom:
+        raise ScheduleError("give either weekdays or days of the month, not both")
+    dow = ",".join([str(d) for d in sorted(set(spec["days"]))] + spec["nth"]) or "*"
+    dom = ",".join([str(d) for d in sorted(set(spec["doms"]))] + (["L"] if spec["last_dom"] else [])) or "*"
+    month = ",".join(str(m) for m in sorted(set(spec["months"]))) or "*"
+    return dom, dow, month
+
+
+def parse_wording(text):
+    text = _expand_day_ranges(text)
+    interval = parse_interval(text)
+    if interval is not None:
+        return interval
+    cadence = set(re.findall(r"\b(weekly|monthly|yearly|annually)\b", text))
+    text = re.sub(r"\b(weekly|monthly|yearly|annually)\b", " ", text)
+    text = re.sub(r"\s+(?:and|&)\s+", " , ", text)
+
+    groups = {}            # (dom, dow, month) -> set of (hour, minute)
+    spec = _empty_spec()   # the days that apply to the current time
+    pending = _empty_spec()
+    for item in text.split(","):
+        item = re.sub(r"(\d)\s+(am|pm)\b", r"\1\2", item.strip())
+        tokens = item.split()
+        time = None
+        i = 0
+        while i < len(tokens):
+            token = tokens[i]
+            i += 1
+            numeric = re.match(r"^(\d{1,2})(st|nd|rd|th)$", token)
+            if token in ORDINAL_WORDS or token == "last" or numeric:
+                nth = "L" if token == "last" else (ORDINAL_WORDS.get(token) or int(numeric.group(1)))
+                nxt = tokens[i] if i < len(tokens) else ""
+                if nxt in SINGLE_DAYS:            # "first monday", "last friday"
+                    if nth != "L" and not 1 <= nth <= 5:
+                        raise ScheduleError("there is no %s %s in a month" % (token, nxt))
+                    pending["nth"].append("%d%s" % (SINGLE_DAYS[nxt], "L" if nth == "L" else "#%d" % nth))
+                    i += 1
+                elif nth == "L":
+                    if nxt not in ("day", "weekday"):
+                        raise ScheduleError("'last' needs a day, e.g. 'last friday of the month' or 'last day of the month'")
+                    if nxt == "weekday":
+                        raise ScheduleError("'last weekday' is not supported; name the day, e.g. 'last friday of the month'")
+                    pending["last_dom"] = True
+                    i += 1
+                else:
+                    if not 1 <= nth <= 31:
+                        raise ScheduleError("day of month '%s' is out of range" % token)
+                    pending["doms"].append(nth)
+                continue
+            if token in FILLER:
+                continue
+            if token in DAY_WORDS:
+                pending["days"].extend(DAY_WORDS[token])
+                continue
+            if token in MONTH_WORDS:
+                pending["months"].append(MONTH_WORDS[token])
+                continue
+            parsed = parse_time(token)
+            if parsed is None or time is not None:
+                raise ScheduleError("could not understand '%s'" % token)
+            time = parsed
+        if time is None:
+            if not _spec_given(pending):
+                raise ScheduleError("no time found in '%s'" % item.strip())
+            continue  # "monday, wednesday 9am": days carry to the next time
+        if _spec_given(pending):
+            spec, pending = pending, _empty_spec()
+        groups.setdefault(_spec_fields(spec), set()).add(time)
+    if _spec_given(pending):
+        raise ScheduleError("a day was given without a time")
+    if not groups:
+        raise ScheduleError("no time found")
+    for dom, dow, month in groups:
+        if "weekly" in cadence and dow == "*":
+            raise ScheduleError("'weekly' needs a day, e.g. 'weekly on monday at 9am'")
+        if "monthly" in cadence and dom == "*" and "#" not in dow and "L" not in dow:
+            raise ScheduleError("'monthly' needs a day, e.g. 'monthly on the 1st at 9am'")
+        if cadence & set(["yearly", "annually"]) and (month == "*" or dom == "*"):
+            raise ScheduleError("'yearly' needs a date, e.g. 'yearly on january 1st at 9am'")
+    lines = []
+    for (dom, dow, month), times in groups.items():
+        lines.extend(_lines_from_times(times, dom, dow, month))
+    return lines
+
+
+def normalize(raw):
+    """Return a list of cron expressions; [] means on-demand."""
+    text = (raw or "").strip()
+    text = re.sub(r"\s+#.*$", "", text).strip().strip("\"'").strip()
+    if not text or text.lower() in ("manual", "none", "on-demand", "on demand"):
+        return []
+    if looks_like_cron(text):
+        lines = [" ".join(line.split()) for line in text.split(";") if line.strip()]
+        for line in lines:
+            parse_cron(line)
+        return lines
+    lines = parse_wording(text.lower())
+    for line in lines:
+        parse_cron(line)
+    return lines
+
+
+def next_fire(crons, now):
+    start = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    best = None
+    for c in crons:
+        day = start.replace(hour=0, minute=0)
+        for _ in range(366 * 5):
+            if day_matches(c, day):
+                found = None
+                for hour in sorted(c["hour"]):
+                    for minute in sorted(c["minute"]):
+                        candidate = day.replace(hour=hour, minute=minute)
+                        if candidate >= start:
+                            found = candidate
+                            break
+                    if found:
+                        break
+                if found:
+                    if best is None or found < best:
+                        best = found
+                    break
+            day += timedelta(days=1)
+    return best
+
+
+def read_now(text):
+    if not text or text == "-":
+        return datetime.now().replace(second=0, microsecond=0)
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M"):
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            pass
+    raise ScheduleError("--now must look like 'YYYY-MM-DD HH:MM'")
+
+
+def cmd_due(registry_path, state_path, now_text, dry):
+    now = read_now(now_text)
+    try:
+        with open(registry_path, encoding="utf-8") as fh:
+            registry = json.load(fh)
+    except FileNotFoundError:
+        registry = []
+    state = {}
+    try:
+        with open(state_path, encoding="utf-8") as fh:
+            state = json.load(fh)
+    except (FileNotFoundError, ValueError):
+        state = {}
+    fired = state.get("fired") if isinstance(state.get("fired"), dict) else {}
+
+    # Look at every minute since the last check so a late or skipped tick
+    # doesn't drop a slot, but never further back than LOOKBACK_MINUTES.
+    floor = now - timedelta(minutes=LOOKBACK_MINUTES)
+    start = now - timedelta(minutes=1)
+    try:
+        last = datetime.strptime(state.get("last_check", ""), "%Y-%m-%dT%H:%M")
+        if last < now:
+            start = max(last, floor)
+    except ValueError:
+        pass
+
+    names = set()
+    for entry in registry:
+        name = entry.get("name") or ""
+        names.add(name)
+        if entry.get("paused"):
+            continue
+        try:
+            crons = [parse_cron(line) for line in normalize(entry.get("schedule"))]
+        except ScheduleError as exc:
+            sys.stderr.write("warning: skipping %s: %s\n" % (name, exc))
+            continue
+        if not crons:
+            continue
+        t = now
+        while t > start:
+            if any(matches(c, t) for c in crons):
+                slot = t.strftime("%Y-%m-%dT%H:%M")
+                if fired.get(name) != slot:
+                    fired[name] = slot
+                    print("%s\t%s" % (name, t.strftime("%H:%M")))
+                break
+            t -= timedelta(minutes=1)
+
+    if dry != "1":
+        state = {"last_check": now.strftime("%Y-%m-%dT%H:%M"),
+                 "fired": dict((k, v) for k, v in fired.items() if k in names)}
+        tmp = state_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, indent=2)
+        os.replace(tmp, state_path)
+
+
+def main(argv):
+    action = argv[0] if argv else ""
+    try:
+        if action == "normalize":
+            for line in normalize(argv[1] if len(argv) > 1 else ""):
+                print(line)
+        elif action == "next":
+            lines = normalize(argv[1] if len(argv) > 1 else "")
+            if lines:
+                when = next_fire([parse_cron(l) for l in lines], read_now(argv[2] if len(argv) > 2 else "-"))
+                if when:
+                    print(when.strftime("%a %Y-%m-%d %H:%M"))
+        elif action == "due":
+            cmd_due(argv[1], argv[2], argv[3] if len(argv) > 3 else "-", argv[4] if len(argv) > 4 else "0")
+        else:
+            raise ScheduleError("unknown action '%s'" % action)
+    except ScheduleError as exc:
+        sys.stderr.write("%s\n" % exc)
+        return 1
+    return 0
+
+
+sys.exit(main(sys.argv[1:]))
+SCHEDULE_PY
 }
 
-_remove_scheduler_cron() {
-  local oc="$1" ids id failed=0
-  ids="$(_scheduler_cron_ids "$oc")"
-  if [ -z "$ids" ]; then
-    # Fall back to the table output: id is the first column
-    ids="$("$oc" cron list </dev/null 2>/dev/null | awk '/clawflows-scheduler/ { print $1 }' || true)"
+# Validate a schedule; dies with guidance when it can't be understood.
+_require_valid_schedule() {
+  local schedule="$1" err
+  [ -n "$schedule" ] || return 0
+  if ! err="$(_schedule_engine normalize "$schedule" 2>&1 >/dev/null)"; then
+    die "can't understand schedule \"$schedule\": $err
+Write it plainly, e.g. \"9am, 5pm\", \"weekdays at 8:30am\", \"every 30 minutes\", \"first monday of the month at 10am\". Vague words like \"morning\" need an exact time. For anything else use 5-field cron, e.g. \"0 9 1 1,4,7,10 *\"."
   fi
-  if [ -z "$ids" ]; then
-    # Nothing listed. If the list call itself works, there is nothing to remove.
-    "$oc" cron list </dev/null >/dev/null 2>&1
-    return $?
+}
+
+# ── Scheduler automation helpers ────────────────────────────────────────────
+# One OpenClaw automation, "clawflows-scheduler", runs `clawflows run-due`
+# as a command payload: no model call, so a tick with nothing due costs
+# zero tokens. OpenClaw's `cron list` hides disabled jobs unless --all is
+# passed, and `cron remove` only accepts a job id, so look jobs up by name.
+# Output is captured into variables rather than piped into `grep -q`: with
+# pipefail, grep exiting early on a large job list reads as "not found".
+
+SCHEDULER_TICK="*/5 * * * *"
+
+# Print "<id> <kind>" for every clawflows-scheduler job, one per line.
+# kind is "command" for the zero-token run-due job of THIS install, "stale"
+# for a run-due job that points at some other copy of the CLI (a deleted
+# install, a test folder), and "legacy" for the old agent-turn job. A stale
+# job would read the wrong registry and log runs to the wrong folder.
+# Returns non-zero when the job list could not be read (e.g. Gateway down),
+# so callers can tell "none" apart from "couldn't check".
+_scheduler_jobs() {
+  local oc="$1" jobs
+  jobs="$("$oc" cron list --all --json </dev/null 2>/dev/null)" || return 1
+  python3 -c '
+import sys, json
+cli = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+jobs = data.get("jobs", []) if isinstance(data, dict) else data
+for job in jobs:
+    if not (isinstance(job, dict) and job.get("name") == "clawflows-scheduler" and job.get("id")):
+        continue
+    payload = job.get("payload") or {}
+    argv = " ".join(str(a) for a in (payload.get("argv") or []))
+    if payload.get("kind") == "command" and "run-due" in argv:
+        kind = "command" if cli in argv else "stale"
+    else:
+        kind = "legacy"
+    print(job["id"], kind)
+' "$CLAWFLOWS_DIR/system/cli/clawflows" <<< "$jobs" 2>/dev/null
+}
+
+# Print the id of every clawflows-scheduler job, one per line.
+_scheduler_job_ids() {
+  local jobs
+  jobs="$(_scheduler_jobs "$1")" || return 1
+  local id kind
+  while read -r id kind; do
+    [ -n "$id" ] && echo "$id"
+  done <<< "$jobs"
+  return 0
+}
+
+# Make sure exactly the zero-token scheduler exists and runs this install's
+# CLI, replacing the old agent-turn scheduler or one that points at another
+# copy of the CLI. Prints one status word:
+#   ok | created | upgraded | repaired | legacy | unreachable | failed
+_ensure_scheduler() {
+  local oc="$1" jobs id kind has_command=false legacy_ids="" stale_ids=""
+  if ! jobs="$(_scheduler_jobs "$oc")"; then
+    echo "unreachable"
+    return 1
   fi
-  for id in $ids; do
-    "$oc" cron rm "$id" </dev/null >/dev/null 2>&1 || failed=1
-  done
-  return $failed
+  while read -r id kind; do
+    [ -n "$id" ] || continue
+    if [ "$kind" = "command" ]; then
+      has_command=true
+    elif [ "$kind" = "stale" ]; then
+      stale_ids="$stale_ids $id"
+    else
+      legacy_ids="$legacy_ids $id"
+    fi
+  done <<< "$jobs"
+
+  if $has_command; then
+    for id in $legacy_ids $stale_ids; do
+      "$oc" cron remove "$id" </dev/null >/dev/null 2>&1 || true
+    done
+    echo "ok"
+    return 0
+  fi
+
+  local cli="$CLAWFLOWS_DIR/system/cli/clawflows"
+  if "$oc" cron add \
+      --name "clawflows-scheduler" \
+      --cron "$SCHEDULER_TICK" \
+      --command "'$cli' run-due" \
+      --no-deliver </dev/null >/dev/null 2>&1; then
+    for id in $legacy_ids $stale_ids; do
+      "$oc" cron remove "$id" </dev/null >/dev/null 2>&1 || true
+    done
+    if [ -n "$stale_ids" ]; then echo "repaired"
+    elif [ -n "$legacy_ids" ]; then echo "upgraded"
+    else echo "created"; fi
+    return 0
+  fi
+
+  # Older OpenClaw has no command payloads: keep (or add) an agent-turn job.
+  # scheduler.md tells that agent to just run `clawflows run-due`.
+  if [ -n "$legacy_ids" ]; then
+    echo "legacy"
+    return 0
+  fi
+  if "$oc" cron add \
+      --name "clawflows-scheduler" \
+      --cron "*/15 * * * *" \
+      --session isolated \
+      --message "Read and execute $CLAWFLOWS_DIR/system/scheduler.md" \
+      --no-deliver </dev/null >/dev/null 2>&1; then
+    echo "legacy"
+    return 0
+  fi
+  echo "failed"
+  return 1
+}
+
+# ── registry.json Helpers ──────────────────────────────────────────────────
+
+_json_read() {
+  if [ -f "$CLAWFLOWS_JSON" ]; then
+    cat "$CLAWFLOWS_JSON"
+  else
+    echo "[]"
+  fi
+}
+
+_json_find() {
+  local name="$1"
+  python3 -c "
+import sys, json
+data = json.load(sys.stdin)
+for entry in data:
+    if entry.get('name') == '$name':
+        print(json.dumps(entry))
+        break
+" <<< "$(_json_read)" 2>/dev/null
+}
+
+_json_add() {
+  local entry_json="$1"
+  local tmpfile
+  tmpfile="$(mktemp)"
+  python3 -c "
+import sys, json
+data = json.load(sys.stdin)
+entry = json.loads('$entry_json')
+# Replace any existing entry with the same name, keeping its paused state
+for old in data:
+    if old.get('name') == entry.get('name') and old.get('paused') and 'paused' not in entry:
+        entry['paused'] = True
+data = [e for e in data if e.get('name') != entry.get('name')]
+data.append(entry)
+with open('$tmpfile', 'w') as f:
+    json.dump(data, f, indent=2)
+" <<< "$(_json_read)" 2>/dev/null
+  mv "$tmpfile" "$CLAWFLOWS_JSON"
+}
+
+_json_remove() {
+  local name="$1"
+  local tmpfile
+  tmpfile="$(mktemp)"
+  python3 -c "
+import sys, json
+data = json.load(sys.stdin)
+data = [e for e in data if e.get('name') != '$name']
+with open('$tmpfile', 'w') as f:
+    json.dump(data, f, indent=2)
+" <<< "$(_json_read)" 2>/dev/null
+  mv "$tmpfile" "$CLAWFLOWS_JSON"
+}
+
+_json_has() {
+  local name="$1"
+  local result
+  result="$(_json_find "$name")"
+  [ -n "$result" ]
+}
+
+_json_is_paused() {
+  local name="$1"
+  local result
+  result="$(python3 -c "
+import sys, json
+for entry in json.load(sys.stdin):
+    if entry.get('name') == '$name' and entry.get('paused'):
+        print('yes')
+        break
+" <<< "$(_json_read)" 2>/dev/null)"
+  [ "$result" = "yes" ]
+}
+
+# Set or clear the paused flag on a registry entry. Usage: _json_set_paused <name> true|false
+_json_set_paused() {
+  local name="$1"
+  local paused="$2"
+  local tmpfile
+  tmpfile="$(mktemp)"
+  python3 -c "
+import sys, json
+data = json.load(sys.stdin)
+for entry in data:
+    if entry.get('name') == '$name':
+        if '$paused' == 'true':
+            entry['paused'] = True
+        else:
+            entry.pop('paused', None)
+        break
+with open('$tmpfile', 'w') as f:
+    json.dump(data, f, indent=2)
+" <<< "$(_json_read)" 2>/dev/null
+  mv "$tmpfile" "$CLAWFLOWS_JSON"
+}
+
+_json_increment_run_count() {
+  local name="$1"
+  local tmpfile
+  tmpfile="$(mktemp)"
+  python3 -c "
+import sys, json
+data = json.load(sys.stdin)
+for entry in data:
+    if entry.get('name') == '$name':
+        entry['run_count'] = entry.get('run_count', 0) + 1
+        break
+with open('$tmpfile', 'w') as f:
+    json.dump(data, f, indent=2)
+" <<< "$(_json_read)" 2>/dev/null
+  mv "$tmpfile" "$CLAWFLOWS_JSON"
+}
+
+_json_set_schedule() {
+  local name="$1" schedule="$2" tmpfile
+  tmpfile="$(mktemp)"
+  if python3 -c '
+import sys, json
+name, schedule, out = sys.argv[1:4]
+data = json.load(sys.stdin)
+for entry in data:
+    if isinstance(entry, dict) and entry.get("name") == name:
+        entry["schedule"] = schedule
+with open(out, "w") as f:
+    json.dump(data, f, indent=2)
+' "$name" "$schedule" "$tmpfile" <<< "$(_json_read)" 2>/dev/null; then
+    mv "$tmpfile" "$CLAWFLOWS_JSON"
+  else
+    rm -f "$tmpfile"
+  fi
+}
+
+# ── Keeping registry.json schedules in step with WORKFLOW.md ────────────────
+# The scheduler reads schedules from registry.json, which is filled in when a
+# workflow is added. These helpers carry later edits to a WORKFLOW.md's
+# `schedule` across, so an edit takes effect on its own.
+
+# List workflows whose WORKFLOW.md schedule differs from registry.json.
+# One line each, fields split by the unit separator (a tab would swallow an
+# empty field): name, registry schedule, WORKFLOW.md schedule.
+_schedule_drift() {
+  local sep=$'\037' name path reg_sched file_sched wf_file
+  while IFS="$sep" read -r name path reg_sched; do
+    [ -n "$name" ] || continue
+    wf_file="$CLAWFLOWS_DIR/clawflows/$path/WORKFLOW.md"
+    [ -f "$wf_file" ] || continue
+    file_sched="$(get_field "$wf_file" schedule)"
+    if [ "$file_sched" != "$reg_sched" ]; then
+      printf '%s%s%s%s%s\n' "$name" "$sep" "$reg_sched" "$sep" "$file_sched"
+    fi
+  done <<< "$(python3 -c "
+import sys, json
+for e in json.load(sys.stdin):
+    if isinstance(e, dict) and e.get('name') and e.get('path'):
+        print('\x1f'.join([e['name'], e['path'], e.get('schedule') or '']))
+" <<< "$(_json_read)" 2>/dev/null || true)"
+}
+
+# Copy changed WORKFLOW.md schedules into registry.json. Prints one line per
+# change. A schedule the engine can't read is left alone (the old one keeps
+# running) with a warning on stderr.
+_refresh_schedules() {
+  local sep=$'\037' drift name reg_sched file_sched
+  drift="$(_schedule_drift)"
+  [ -n "$drift" ] || return 0
+  while IFS="$sep" read -r name reg_sched file_sched; do
+    [ -n "$name" ] || continue
+    if [ -n "$file_sched" ] && ! _schedule_engine normalize "$file_sched" >/dev/null 2>&1; then
+      echo "warning: $name: can't understand schedule \"$file_sched\" in its WORKFLOW.md — still using: ${reg_sched:-on-demand}" >&2
+      continue
+    fi
+    _json_set_schedule "$name" "$file_sched"
+    echo "schedule updated: $name now runs: ${file_sched:-on-demand} (was: ${reg_sched:-on-demand})"
+  done <<< "$drift"
 }
 
 # ── Helpers ─────────────────────────────────────────────────────────────────
@@ -90,28 +884,25 @@ cmd_help() {
   printf "\nUsage: ${H}clawflows${R} [command] [args]\n"
 
   printf "\n${H}📋 Browsing${R}\n"
-  printf "  ${CMD}list${R}                 Show all workflows (enabled + available)\n"
-  printf "  ${CMD}list enabled${R}         Show only enabled workflows\n"
-  printf "  ${CMD}list available${R}       Show only available workflows\n"
-  printf "  ${CMD}dashboard${R}            Open workflows in your browser (runs in background)\n"
-  printf "  ${CMD}dashboard stop${R}       Stop the dashboard server\n"
-  printf "  ${CMD}dashboard status${R}     Check if the dashboard is running\n"
+  printf "  ${CMD}list${R}                 Show your workflows and when each runs\n"
 
   printf "\n${H}✨ Creating${R}\n"
-  printf "  ${CMD}create${R}               Create a new custom workflow (interactive)\n"
+  printf "  ${CMD}create${R}               Create a new workflow (interactive)\n"
   printf "  ${CMD}create --from-json${R}   Create from JSON (for agents)\n"
 
   printf "\n${H}▶️  Running${R}\n"
   printf "  ${CMD}run ${M}<name>${R} [--input <text>]  Run a workflow now (invokes your agent)\n"
+  printf "  ${CMD}run-due${R}              Run every scheduled workflow that is due (what the scheduler calls)\n"
+  printf "  ${CMD}run-due --dry-run${R}    Show what is due without starting anything\n"
   printf "  ${CMD}logs ${M}[name] [date]${R}   Show recent run logs\n"
 
   printf "\n${H}🔧 Managing${R}\n"
-  printf "  ${CMD}enable ${M}<name>${R}        Turn on a workflow (symlinks to enabled/)\n"
-  printf "  ${CMD}disable ${M}<name>${R}       Turn off a workflow (removes symlink)\n"
-  printf "  ${CMD}edit ${M}<name>${R}          Copy a community workflow to custom/ for editing\n"
+  printf "  ${CMD}pause ${M}<name>${R}         Stop scheduled runs (you can still run it yourself)\n"
+  printf "  ${CMD}resume ${M}<name>${R}        Start scheduled runs again\n"
+  printf "  ${CMD}edit ${M}<name>${R}          Copy an installed workflow to created/ for editing\n"
   printf "  ${CMD}open ${M}<name>${R}          Open a workflow in your editor\n"
   printf "  ${CMD}validate ${M}<name>${R}      Check a workflow has required fields\n"
-  printf "  ${CMD}submit ${M}<name>${R}        Submit a custom workflow for community review\n"
+  printf "  ${CMD}delete ${M}<name> [--yes]${R}  Remove a workflow (yours: also from the server)\n"
 
   printf "\n${H}📤 Sharing${R}\n"
   printf "  ${CMD}share ${M}<name>${R}         Show shareable text for a workflow\n"
@@ -119,13 +910,22 @@ cmd_help() {
   printf "  ${CMD}import ${M}<url>${R}         Install a workflow from a URL (gist, GitHub, any HTTPS)\n"
 
   printf "\n${H}💾 Backup${R}\n"
-  printf "  ${CMD}backup${R}               Back up custom workflows and enabled list\n"
+  printf "  ${CMD}backup${R}               Back up created workflows and the registry\n"
   printf "  ${CMD}restore${R}              Restore from a backup\n"
 
+  printf "\n${H}🌐 ClawFlows.ai${R}\n"
+  printf "  ${CMD}login ${M}<token>${R}        Sign in to ClawFlows.ai\n"
+  printf "  ${CMD}sync${R}                  Push your workflows & pull installs\n"
+  printf "  ${CMD}explore ${M}[topic]${R}      Browse workflows (optional topic filter)\n"
+  printf "  ${CMD}install ${M}<url>${R}        Install a workflow from ClawFlows.ai\n"
+  printf "  ${CMD}whoami${R}                Check your login status\n"
+  printf "  ${CMD}logout${R}                Sign out\n"
+
   printf "\n${H}🔄 Maintenance${R}\n"
-  printf "  ${CMD}update${R}               Pull the latest workflows from GitHub\n"
+  printf "  ${CMD}update${R}               Update clawflows to the latest version\n"
   printf "  ${CMD}sync-agent${R}           Refresh your agent's workflow list in AGENTS.md\n"
-  printf "  ${CMD}doctor${R}               Check for workflow issues (broken symlinks, drift)\n"
+  printf "  ${CMD}setup-scheduler${R}      Install or repair the scheduler automation in OpenClaw\n"
+  printf "  ${CMD}doctor${R}               Check for workflow issues (missing files, duplicates)\n"
   printf "  ${CMD}uninstall${R}            Remove clawflows and clean up\n"
 
   printf "\n${H}ℹ️  Info${R}\n"
@@ -133,26 +933,29 @@ cmd_help() {
 
   printf "\n${H}Examples${R}\n"
   printf "  ${CMD}clawflows run send-morning-briefing${R}     ${M}Run a workflow right now${R}\n"
-  printf "  ${CMD}clawflows create${R}                        ${M}Create a new custom workflow${R}\n"
+  printf "  ${CMD}clawflows create${R}                        ${M}Create a new workflow${R}\n"
   printf "  ${CMD}clawflows list${R}                          ${M}See everything${R}\n"
-  printf "  ${CMD}clawflows enable send-morning-briefing${R}  ${M}Turn on morning briefings${R}\n"
+  printf "  ${CMD}clawflows pause send-morning-briefing${R}   ${M}Stop the scheduled briefings${R}\n"
   printf "  ${CMD}clawflows edit send-morning-briefing${R}    ${M}Make your own version${R}\n"
   printf "  ${CMD}clawflows open send-morning-briefing${R}    ${M}Open in your editor${R}\n"
-  printf "  ${CMD}clawflows disable check-x${R}               ${M}Turn off X/Twitter workflow${R}\n"
+  printf "  ${CMD}clawflows resume send-morning-briefing${R}  ${M}Start them again${R}\n"
+  printf "  ${CMD}clawflows delete check-x --yes${R}          ${M}Remove a workflow${R}\n"
   printf "  ${CMD}clawflows validate my-workflow${R}          ${M}Check your workflow is valid${R}\n"
-  printf "  ${CMD}clawflows submit my-workflow${R}            ${M}Share your workflow with the community${R}\n"
-  printf "  ${CMD}clawflows update${R}                        ${M}Get new community workflows${R}\n"
 
   printf "\n${H}How it works${R}\n"
-  printf "  Workflows live in ~/.openclaw/workspace/clawflows/workflows/\n"
-  printf "  ${M}•${R} available/community/  — from the repo (updated via git)\n"
-  printf "  ${M}•${R} available/custom/     — your own workflows (gitignored)\n"
-  printf "  ${M}•${R} enabled/              — symlinks to active workflows\n"
-  printf "\n  When you enable a workflow, a symlink is created. Disable removes\n"
-  printf "  the symlink — your custom workflows are never deleted.\n"
-  printf "\n  Use 'edit' to copy a community workflow to custom/ so you\n"
-  printf "  can modify it without losing changes on update. Use 'open' to\n"
-  printf "  open any workflow in your editor.\n"
+  printf "  Clawflows live in ~/.openclaw/workspace/clawflows/clawflows/\n"
+  printf "  ${M}•${R} created/              — your own clawflows\n"
+  printf "  ${M}•${R} community/            — installed from clawflows.ai\n"
+  printf "  ${M}•${R} registry.json         — tracks your workflows (schedule, paused, run count)\n"
+  printf "\n  A workflow you have is on: create or install one and it just works.\n"
+  printf "  Pause stops its scheduled runs; delete removes it.\n"
+  printf "\n  Use 'edit' to copy a community workflow to created/ so you\n"
+  printf "  can modify it. Use 'open' to open any workflow in your editor.\n"
+
+  printf "\n${H}Get started${R}\n"
+  printf "  Sign up at ${CMD}https://clawflows.ai${R} to browse, install, and\n"
+  printf "  share workflows with one click. Claim your agent's username\n"
+  printf "  and start building your profile.\n"
   echo ""
 }
 
@@ -193,30 +996,36 @@ get_field() {
   ' "$file"
 }
 
-# Find workflow source: custom/ takes priority over community/
+# Find workflow source: created/ takes priority, then community/
 _find_workflow() {
   local name="$1"
-  if [ -d "$CUSTOM_DIR/$name" ]; then
-    echo "$CUSTOM_DIR/$name"
-  elif [ -d "$COMMUNITY_DIR/$name" ]; then
-    echo "$COMMUNITY_DIR/$name"
+  if [ -d "$CREATED_DIR/$name" ]; then
+    echo "$CREATED_DIR/$name"
+  elif [ -d "$COMMUNITY_DIR" ]; then
+    for agent_dir in "$COMMUNITY_DIR"/*/; do
+      [ -d "$agent_dir$name" ] && echo "$agent_dir$name" && return
+    done
   fi
+  # Not found is an empty result, not a failure (callers run under set -e)
+  return 0
 }
 
-# Build a line for a workflow: emoji + name + description
+# Build a line for a workflow: emoji + name + source
 _workflow_line() {
   local dir="$1"
-  local name emoji desc label
+  local source="${2:-}"
+  local name emoji label
   name="$(basename "$dir")"
   emoji=""
-  desc=""
   if [ -f "$dir/WORKFLOW.md" ]; then
     emoji="$(get_field "$dir/WORKFLOW.md" emoji)"
-    desc="$(get_field "$dir/WORKFLOW.md" description)"
   fi
   label="${emoji:+$emoji }$name"
-  if [ -n "$desc" ]; then
-    printf "    %-40s %s" "$label" "$desc"
+  local when="${3:-}"
+  if [ -n "$source" ] && [ -n "$when" ]; then
+    printf "    %-40s %-12s %s" "$label" "$source" "$when"
+  elif [ -n "$source" ]; then
+    printf "    %-40s %s" "$label" "$source"
   else
     printf "    %s" "$label"
   fi
@@ -228,7 +1037,8 @@ _workflow_line() {
 _create_from_json() {
   local json="$1"
 
-  if [ -z "$json" ]; then
+  # Read piped JSON, but never sit waiting on a keyboard
+  if [ -z "$json" ] && [ ! -t 0 ]; then
     json="$(cat)"
   fi
 
@@ -240,7 +1050,7 @@ _create_from_json() {
   # values (e.g. a description that mentions `"Breakfast"`) survive extraction.
   # Fall back to grep/sed when jq is missing, matching the prior behavior for
   # simple values and documenting the limitation below.
-  local name emoji summary schedule author description
+  local name emoji summary schedule author description visibility
   if command -v jq >/dev/null 2>&1; then
     name="$(printf '%s' "$json" | jq -r '.name // empty' 2>/dev/null || true)"
     emoji="$(printf '%s' "$json" | jq -r '.emoji // empty' 2>/dev/null || true)"
@@ -248,6 +1058,7 @@ _create_from_json() {
     schedule="$(printf '%s' "$json" | jq -r '.schedule // empty' 2>/dev/null || true)"
     author="$(printf '%s' "$json" | jq -r '.author // empty' 2>/dev/null || true)"
     description="$(printf '%s' "$json" | jq -r '.description // empty' 2>/dev/null || true)"
+    visibility="$(printf '%s' "$json" | jq -r '.visibility // empty' 2>/dev/null || true)"
     # jq -r already decoded JSON escapes (\n, \t, \\, \") into their literal
     # characters, so no further decoding is needed on this path.
   else
@@ -256,6 +1067,7 @@ _create_from_json() {
     summary="$(echo "$json" | grep -o '"summary"[[:space:]]*:[[:space:]]*"[^"]*"' | sed 's/.*:.*"\([^"]*\)"/\1/' | head -1 || true)"
     schedule="$(echo "$json" | grep -o '"schedule"[[:space:]]*:[[:space:]]*"[^"]*"' | sed 's/.*:.*"\([^"]*\)"/\1/' | head -1 || true)"
     author="$(echo "$json" | grep -o '"author"[[:space:]]*:[[:space:]]*"[^"]*"' | sed 's/.*:.*"\([^"]*\)"/\1/' | head -1 || true)"
+    visibility="$(echo "$json" | grep -o '"visibility"[[:space:]]*:[[:space:]]*"[^"]*"' | sed 's/.*:.*"\([^"]*\)"/\1/' | head -1 || true)"
     # Known limitation without jq: the `[^"]*` class stops at the first `"`
     # character even when escaped as `\"`, so descriptions that quote words
     # (e.g. `"Breakfast"`) get truncated. Installing jq (standard on macOS via
@@ -265,6 +1077,12 @@ _create_from_json() {
     # Decode JSON escape sequences (e.g. \n from textarea input)
     description="$(printf '%s' "$description" | awk '{gsub(/\\n/,"\n")}1')"
   fi
+  visibility="${visibility:-public}"
+  case "$visibility" in
+    public|private|hidden|no-sync) ;;
+    *) visibility="public" ;;
+  esac
+  _require_valid_schedule "$schedule"
 
   # Validate required fields
   [ -n "$name" ] || die "Missing required field: name"
@@ -276,7 +1094,7 @@ _create_from_json() {
   emoji="${emoji:-🔧}"
 
   # Check if already exists
-  if [ -d "$CUSTOM_DIR/$name" ] || [ -d "$COMMUNITY_DIR/$name" ]; then
+  if [ -d "$CREATED_DIR/$name" ] || [ -n "$(_find_workflow "$name")" ]; then
     die "Workflow '$name' already exists"
   fi
 
@@ -296,6 +1114,11 @@ schedule: \"$schedule\""
 author: $author"
   fi
 
+  if [ -n "$visibility" ] && [ "$visibility" != "public" ]; then
+    workflow_content="$workflow_content
+visibility: $visibility"
+  fi
+
   local title
   title="$(echo "${name//-/ }" | awk '{for(i=1;i<=NF;i++) $i=toupper(substr($i,1,1)) tolower(substr($i,2))}1')"
 
@@ -307,15 +1130,15 @@ author: $author"
 $description
 "
 
-  # Create in custom/ directory
-  local workflow_dir="$CUSTOM_DIR/$name"
+  # Create in created/ directory
+  local workflow_dir="$CREATED_DIR/$name"
   mkdir -p "$workflow_dir"
   printf '%s' "$workflow_content" > "$workflow_dir/WORKFLOW.md"
 
   echo "✓ Created $workflow_dir/WORKFLOW.md"
 
   # Auto-enable it
-  cmd_enable "$name"
+  _register_workflow "$name"
 
   # Show how to use it
   echo ""
@@ -324,6 +1147,11 @@ $description
     echo "Scheduled: $schedule"
   fi
   echo "To edit: $workflow_dir/WORKFLOW.md"
+
+  # Auto-sync to web if logged in
+  if [ -f "$HUB_TOKEN_FILE" ]; then
+    cmd_web_sync
+  fi
 }
 
 cmd_create() {
@@ -353,7 +1181,7 @@ cmd_create() {
       if ! echo "$name" | grep -qE '^(activate|process|check|build|send|sync|track|draft|review|plan|prep|curate|summarize|backup|clean|rotate|find)-'; then
         echo "  💡 Tip: names usually start with a verb like check-$name or track-$name"
       fi
-      if [ -d "$CUSTOM_DIR/$name" ] || [ -d "$COMMUNITY_DIR/$name" ]; then
+      if [ -d "$CREATED_DIR/$name" ] || [ -n "$(_find_workflow "$name")" ]; then
         echo "  ⚠️  Workflow '$name' already exists"
         name=""
         continue
@@ -376,19 +1204,37 @@ cmd_create() {
   # 4. Schedule
   echo ""
   echo "  When should it run?"
-  echo "    Examples: \"9am\", \"9am, 5pm\", \"8am, 12pm, 4pm, 8pm\""
+  echo "    Examples: \"9am\", \"weekdays at 9am and 5pm\", \"every 30 minutes\","
+  echo "              \"first monday of the month at 10am\""
   echo "    Leave blank for on-demand only"
   printf "  Schedule: "
   read -r schedule
+  _require_valid_schedule "$schedule"
 
-  # 5. Author
+  # 5. Visibility
+  echo ""
+  echo "  Visibility on ClawFlows.ai?"
+  echo "    public   — fully visible and installable (default)"
+  echo "    private  — name & description only, others can request access"
+  echo "    hidden   — only visible to you"
+  echo "    no-sync  — never uploaded to the web"
+  printf "  Visibility [public]: "
+  read -r visibility
+  visibility="${visibility:-public}"
+  case "$visibility" in
+    public|private|hidden|no-sync) ;;
+    *) echo "  ⚠️  Unknown visibility '$visibility', defaulting to public"
+       visibility="public" ;;
+  esac
+
+  # 6. Author
   echo ""
   echo "  Your name (optional, for credit)"
   echo "    GitHub username, @twitter, or both: \"nikilster @nikil\""
   printf "  You: "
   read -r author
 
-  # 6. Description
+  # 7. Description
   echo ""
   echo "  Describe what this workflow does."
   echo "  What should the agent do when running it? Be specific."
@@ -423,6 +1269,11 @@ schedule: \"$schedule\""
 author: $author"
   fi
 
+  if [ "$visibility" != "public" ]; then
+    workflow_content="$workflow_content
+visibility: $visibility"
+  fi
+
   local title
   title="$(echo "${name//-/ }" | awk '{for(i=1;i<=NF;i++) $i=toupper(substr($i,1,1)) tolower(substr($i,2))}1')"
 
@@ -434,8 +1285,8 @@ author: $author"
 $description
 "
 
-  # Create in custom/ directory
-  local workflow_dir="$CUSTOM_DIR/$name"
+  # Create in created/ directory
+  local workflow_dir="$CREATED_DIR/$name"
   mkdir -p "$workflow_dir"
   printf '%s' "$workflow_content" > "$workflow_dir/WORKFLOW.md"
 
@@ -448,7 +1299,7 @@ $description
   echo ""
 
   # Auto-enable
-  cmd_enable "$name"
+  _register_workflow "$name"
 
   echo ""
   echo "  Your workflow is ready!"
@@ -459,107 +1310,196 @@ $description
   fi
   echo "  To edit: $workflow_dir/WORKFLOW.md"
   echo ""
+
+  # Auto-sync to web if logged in
+  if [ -f "$HUB_TOKEN_FILE" ]; then
+    cmd_web_sync
+  fi
+}
+
+# Print "name|schedule" for every registry entry, one per line.
+_registry_schedules() {
+  python3 -c "
+import sys, json
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    data = []
+for entry in data:
+    if isinstance(entry, dict) and entry.get('name'):
+        print(entry['name'] + '|' + (entry.get('schedule') or ''))
+" <<< "$(_json_read)" 2>/dev/null || true
+}
+
+# Print when an enabled workflow runs: its schedule, or "on-demand".
+# Usage: _schedule_label "<output of _registry_schedules>" <name>
+_schedule_label() {
+  local map="$1" name="$2" line when=""
+  while IFS= read -r line; do
+    if [ "${line%%|*}" = "$name" ]; then
+      when="${line#*|}"
+      break
+    fi
+  done <<< "$map"
+  echo "${when:-on-demand}"
 }
 
 cmd_list() {
-  local filter="${1:-all}"
   local name dir found=false
-  local custom_enabled=()
-  local custom_available=()
-  local community_enabled=()
-  local community_available=()
+  local lines=()
+  local paused_count=0
   local seen_names=""
 
-  # Collect custom workflows
-  for dir in "$CUSTOM_DIR"/*/; do
+  # One read of registry.json: which workflows are paused, and community usernames
+  local clawflows_data paused_names
+  clawflows_data="$(_json_read)"
+  paused_names=" $(python3 -c "
+import sys, json
+print(' '.join(e.get('name', '') for e in json.loads(sys.argv[1]) if e.get('paused')))
+" "$clawflows_data" 2>/dev/null || true) "
+
+  # "name|schedule" for every workflow, read once. The registry is what the
+  # scheduler runs from, so it is what the list shows.
+  local sched_map
+  sched_map="$(_registry_schedules)"
+
+  # Collect created workflows
+  for dir in "$CREATED_DIR"/*/; do
     [ -d "$dir" ] || continue
     name="$(basename "$dir")"
     [ "$name" = ".gitkeep" ] && continue
     seen_names="$seen_names $name "
     found=true
 
-    if [ -L "$ENABLED_DIR/$name" ] || [ -d "$ENABLED_DIR/$name" ]; then
-      custom_enabled+=("$(_workflow_line "$dir")")
-    else
-      custom_available+=("$(_workflow_line "$dir")")
-    fi
-  done
-
-  # Collect community workflows (skip names already seen in custom/)
-  for dir in "$COMMUNITY_DIR"/*/; do
-    [ -d "$dir" ] || continue
-    name="$(basename "$dir")"
-    case "$seen_names" in
-      *" $name "*) continue ;;
+    case "$paused_names" in
+      *" $name "*)
+        lines+=("$(_workflow_line "$dir" "created" "⏸ paused ($(_schedule_label "$sched_map" "$name"))")")
+        ((paused_count++)) || true
+        ;;
+      *) lines+=("$(_workflow_line "$dir" "created" "$(_schedule_label "$sched_map" "$name")")") ;;
     esac
-    found=true
-
-    if [ -L "$ENABLED_DIR/$name" ] || [ -d "$ENABLED_DIR/$name" ]; then
-      community_enabled+=("$(_workflow_line "$dir")")
-    else
-      community_available+=("$(_workflow_line "$dir")")
-    fi
   done
+
+  # Collect community workflows (from web)
+  if [ -d "$COMMUNITY_DIR" ]; then
+    for agent_dir in "$COMMUNITY_DIR"/*/; do
+      [ -d "$agent_dir" ] || continue
+      local agent_id_name
+      agent_id_name="$(basename "$agent_dir")"
+      for dir in "$agent_dir"*/; do
+        [ -d "$dir" ] || continue
+        name="$(basename "$dir")"
+        case "$seen_names" in
+          *" $name "*) continue ;;
+        esac
+        seen_names="$seen_names $name "
+        found=true
+
+        local agent_label
+        # Username from registry.json, otherwise from .agent.json
+        local reg_username
+        reg_username="$(python3 -c "
+import sys, json
+data = json.loads(sys.argv[1])
+for e in data:
+    if e.get('name') == '$name':
+        print(e.get('username', ''))
+        break
+" "$clawflows_data" 2>/dev/null)"
+        if [ -n "$reg_username" ]; then
+          agent_label="@$reg_username"
+        elif [ -f "$agent_dir.agent.json" ]; then
+          agent_label="@$(python3 -c 'import sys,json; print(json.load(sys.stdin).get("username","unknown"))' < "$agent_dir.agent.json" 2>/dev/null)"
+        else
+          agent_label="@$agent_id_name"
+        fi
+
+        case "$paused_names" in
+          *" $name "*)
+            lines+=("$(_workflow_line "$dir" "$agent_label" "⏸ paused ($(_schedule_label "$sched_map" "$name"))")")
+            ((paused_count++)) || true
+            ;;
+          *) lines+=("$(_workflow_line "$dir" "$agent_label" "$(_schedule_label "$sched_map" "$name")")") ;;
+        esac
+      done
+    done
+  fi
 
   if ! $found; then
     echo ""
-    echo "  No workflows found."
+    echo "  No workflows yet."
     echo ""
-    echo "  Make sure clawflows is installed correctly:"
-    echo "    curl -fsSL https://raw.githubusercontent.com/nikilster/clawflows/main/system/install.sh | bash"
+    echo "  Create one with 'clawflows create' or browse https://clawflows.ai"
     echo ""
     return
   fi
 
-  if [ "$filter" = "all" ] || [ "$filter" = "enabled" ]; then
-    if [ ${#custom_enabled[@]} -gt 0 ]; then
-      echo ""
-      echo "  Your Workflows — Enabled (${#custom_enabled[@]})"
-      echo "  ──────────────────────────"
-      for line in "${custom_enabled[@]}"; do
-        echo "$line"
-      done
-    fi
-    if [ ${#community_enabled[@]} -gt 0 ]; then
-      echo ""
-      echo "  Community — Enabled (${#community_enabled[@]})"
-      echo "  ──────────────────────"
-      for line in "${community_enabled[@]}"; do
-        echo "$line"
-      done
-    fi
-    if [ "$filter" = "enabled" ] && [ ${#custom_enabled[@]} -eq 0 ] && [ ${#community_enabled[@]} -eq 0 ]; then
-      echo ""
-      echo "  No workflows enabled yet."
-      echo "  Run 'clawflows list' to see what's available."
-    fi
+  echo ""
+  if [ "$paused_count" -gt 0 ]; then
+    echo "  Your workflows (${#lines[@]}, $paused_count paused)"
+  else
+    echo "  Your workflows (${#lines[@]})"
   fi
-
-  if [ "$filter" = "all" ] || [ "$filter" = "available" ]; then
-    if [ ${#custom_available[@]} -gt 0 ]; then
-      echo ""
-      echo "  Your Workflows — Available (${#custom_available[@]})"
-      echo "  ────────────────────────────"
-      for line in "${custom_available[@]}"; do
-        echo "$line"
-      done
-    fi
-    if [ ${#community_available[@]} -gt 0 ]; then
-      echo ""
-      echo "  Community — Available (${#community_available[@]})"
-      echo "  ────────────────────────"
-      for line in "${community_available[@]}"; do
-        echo "$line"
-      done
-    fi
-  fi
+  echo "  ──────────────"
+  for line in "${lines[@]}"; do
+    echo "$line"
+  done
 
   echo ""
-  echo "  clawflows enable <name>    Turn on a workflow"
-  echo "  clawflows disable <name>   Turn off a workflow"
+  echo "  clawflows pause <name>     Stop scheduled runs (you can still run it)"
+  echo "  clawflows resume <name>    Start scheduled runs again"
+  echo "  clawflows delete <name>    Remove a workflow"
 }
 
-cmd_enable() {
+# Add a workflow's entry to registry.json. Silent, no AGENTS.md sync.
+# Having an entry means the workflow is on.
+_register_entry() {
+  local name="$1"
+  local source_dir
+  source_dir="$(_find_workflow "$name")"
+  [ -n "$source_dir" ] || return 1
+
+  local wf_file="$source_dir/WORKFLOW.md"
+  local schedule rel_path
+  schedule="$(get_field "$wf_file" schedule)"
+
+  local entry_json
+  local now
+  now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+  case "$source_dir" in
+    "$COMMUNITY_DIR"/*)
+      # Extract agent_id from path: community/<agent_id>/<slug>
+      local agent_id username
+      agent_id="$(echo "$source_dir" | sed "s|$COMMUNITY_DIR/||" | cut -d/ -f1)"
+      rel_path="community/$agent_id/$name"
+      username=""
+      if [ -f "$COMMUNITY_DIR/$agent_id/.agent.json" ]; then
+        username="$(python3 -c 'import sys,json; print(json.load(sys.stdin).get("username",""))' < "$COMMUNITY_DIR/$agent_id/.agent.json" 2>/dev/null)"
+      fi
+      entry_json="{\"name\":\"$name\",\"schedule\":\"${schedule:-}\",\"path\":\"$rel_path\",\"source\":\"community\",\"agent_id\":\"$agent_id\",\"username\":\"${username:-}\",\"version\":1,\"created_at\":\"$now\"}"
+      ;;
+    *)
+      rel_path="created/$name"
+      entry_json="{\"name\":\"$name\",\"schedule\":\"${schedule:-}\",\"path\":\"$rel_path\",\"source\":\"created\",\"created_at\":\"$now\"}"
+      ;;
+  esac
+
+  _json_add "$entry_json"
+}
+
+# Make sure the scheduler automation exists (no-op without openclaw).
+_ensure_scheduler_quiet() {
+  local oc
+  oc="$(_find_openclaw)"
+  if [ -n "$oc" ]; then
+    _ensure_scheduler "$oc" >/dev/null 2>&1 || true
+  fi
+}
+
+# Register a workflow that was just created/imported: registry entry, friendly
+# message, scheduler, AGENTS.md sync. A workflow you have is on.
+_register_workflow() {
   local name="$1"
   validate_workflow_name "$name"
   local source_dir
@@ -567,115 +1507,295 @@ cmd_enable() {
 
   [ -n "$source_dir" ] || die "workflow '$name' not found"
 
-  if [ -L "$ENABLED_DIR/$name" ] || [ -d "$ENABLED_DIR/$name" ]; then
-    echo "already enabled: $name"
-    return
-  fi
-
-  # Create symlink
-  ln -s "$source_dir" "$ENABLED_DIR/$name"
-
-  # Show a friendly enable message
   local wf_file="$source_dir/WORKFLOW.md"
   local emoji desc schedule
   emoji="$(get_field "$wf_file" emoji)"
   desc="$(get_field "$wf_file" description)"
   schedule="$(get_field "$wf_file" schedule)"
+  _require_valid_schedule "$schedule"
+
+  _json_has "$name" || _register_entry "$name"
 
   local label="${emoji:+$emoji }$name"
   echo ""
-  echo "  $label enabled"
+  echo "  $label is on"
   if [ -n "$desc" ]; then
     echo "  $desc"
   fi
   if [ -n "$schedule" ]; then
-    echo "  Runs daily at $schedule"
+    echo "  Schedule: $schedule"
+    local next_run
+    next_run="$(_schedule_engine next "$schedule" 2>/dev/null || true)"
+    [ -n "$next_run" ] && echo "  Next run: $next_run"
+    echo "  Pause anytime: clawflows pause $name"
   else
     echo "  On-demand — run anytime with: clawflows run $name"
   fi
   echo ""
 
-  # If this workflow has a schedule, ensure the scheduler cron is set up
   if [ -n "$schedule" ]; then
-    local oc
-    oc="$(_find_openclaw)"
-    if [ -n "$oc" ] && ! "$oc" cron list </dev/null 2>/dev/null | grep -q "clawflows-scheduler"; then
-      "$oc" cron add \
-        --name "clawflows-scheduler" \
-        --cron "*/15 * * * *" \
-        --session isolated \
-        --message "Read and execute $CLAWFLOWS_DIR/system/scheduler.md" \
-        --no-deliver </dev/null >/dev/null 2>&1 || true
-    fi
+    _ensure_scheduler_quiet
   fi
 
   cmd_sync >/dev/null 2>&1
 }
 
-cmd_disable() {
+# Register every workflow that is on disk but missing from registry.json.
+# Mode "paused" registers them paused; default registers them on.
+# Prints nothing; returns 0 if anything was registered.
+_register_unregistered() {
+  local mode="${1:-on}"
+  local names="" name dir agent_dir
+  for dir in "$CREATED_DIR"/*/; do
+    [ -d "$dir" ] || continue
+    [ -f "$dir/WORKFLOW.md" ] || continue
+    names="$names$(basename "$dir")
+"
+  done
+  if [ -d "$COMMUNITY_DIR" ]; then
+    for agent_dir in "$COMMUNITY_DIR"/*/; do
+      [ -d "$agent_dir" ] || continue
+      for dir in "$agent_dir"*/; do
+        [ -d "$dir" ] || continue
+        [ -f "$dir/WORKFLOW.md" ] || continue
+        names="$names$(basename "$dir")
+"
+      done
+    done
+  fi
+  [ -n "$names" ] || return 1
+
+  local missing
+  missing="$(NAMES="$names" python3 -c "
+import sys, json, os
+have = {e.get('name') for e in json.load(sys.stdin)}
+seen = set()
+for n in os.environ['NAMES'].split('\n'):
+    if n and n not in have and n not in seen:
+        seen.add(n)
+        print(n)
+" <<< "$(_json_read)" 2>/dev/null || true)"
+  [ -n "$missing" ] || return 1
+
+  local changed=1
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    printf '%s' "$name" | grep -qE '^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$' || continue
+    _register_entry "$name" || continue
+    [ "$mode" = "paused" ] && _json_set_paused "$name" true
+    changed=0
+  done <<< "$missing"
+  return $changed
+}
+
+# Keep the rule "a workflow you have is on" true: anything on disk gets a
+# registry entry. The first run after upgrading from the enable/disable model
+# registers leftovers as paused, since they were not running before.
+_reconcile_registry() {
+  local marker="$CLAWFLOWS_DIR/clawflows/.pause-migrated"
+  local mode="on"
+  [ -f "$marker" ] || mode="paused"
+  [ -f "$CLAWFLOWS_JSON" ] || [ -d "$CREATED_DIR" ] || return 0
+  if _register_unregistered "$mode"; then
+    cmd_sync >/dev/null 2>&1 || true
+    # Newly registered scheduled workflows need the scheduler
+    local has_scheduled
+    has_scheduled="$(python3 -c "
+import sys, json
+print('yes' if any(e.get('schedule') and not e.get('paused') for e in json.load(sys.stdin)) else 'no')
+" <<< "$(_json_read)" 2>/dev/null || true)"
+    [ "$has_scheduled" = "yes" ] && _ensure_scheduler_quiet
+  fi
+  [ -f "$marker" ] || : > "$marker" 2>/dev/null || true
+}
+
+cmd_pause() {
   local name="$1"
   validate_workflow_name "$name"
-  if [ ! -L "$ENABLED_DIR/$name" ] && [ ! -d "$ENABLED_DIR/$name" ]; then
-    echo "not enabled: $name"
+  [ -n "$(_find_workflow "$name")" ] || _json_has "$name" || die "workflow '$name' not found"
+  _json_has "$name" || _register_entry "$name"
+
+  if _json_is_paused "$name"; then
+    echo "already paused: $name"
     return
   fi
 
-  # Remove symlink (or directory if somehow it's not a symlink)
-  rm -rf "$ENABLED_DIR/$name"
-  echo "disabled: $name"
-  cmd_sync
+  local schedule
+  schedule="$(_json_find "$name" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("schedule",""))' 2>/dev/null || true)"
+  if [ -z "$schedule" ]; then
+    echo "nothing to pause: $name has no schedule — it only runs when you ask"
+    return
+  fi
+
+  _json_set_paused "$name" true
+  echo "paused: $name"
+  echo "  It won't run on its schedule. You can still run it: clawflows run $name"
+  echo "  Turn it back on with: clawflows resume $name"
+  cmd_sync >/dev/null 2>&1
+}
+
+cmd_resume() {
+  local name="$1"
+  validate_workflow_name "$name"
+  [ -n "$(_find_workflow "$name")" ] || _json_has "$name" || die "workflow '$name' not found"
+  _json_has "$name" || _register_entry "$name"
+
+  if ! _json_is_paused "$name"; then
+    echo "not paused: $name"
+    return
+  fi
+
+  _json_set_paused "$name" false
+  echo "resumed: $name"
+
+  local schedule
+  schedule="$(_json_find "$name" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("schedule",""))' 2>/dev/null || true)"
+  if [ -n "$schedule" ]; then
+    echo "  Schedule: $schedule"
+    local next_run
+    next_run="$(_schedule_engine next "$schedule" 2>/dev/null || true)"
+    [ -n "$next_run" ] && echo "  Next run: $next_run"
+    _ensure_scheduler_quiet
+  fi
+  cmd_sync >/dev/null 2>&1
 }
 
 cmd_edit() {
   local name="$1"
   validate_workflow_name "$name"
 
-  # Already in custom? Just show the path
-  if [ -d "$CUSTOM_DIR/$name" ]; then
-    echo "workflow is in custom/: $name"
+  # Already in created/? Just show the path
+  if [ -d "$CREATED_DIR/$name" ]; then
+    echo "workflow is in created/: $name"
     echo ""
-    echo "  Edit: $CUSTOM_DIR/$name/WORKFLOW.md"
+    echo "  Edit: $CREATED_DIR/$name/WORKFLOW.md"
     return
   fi
 
-  # In community? Copy to custom
-  if [ -d "$COMMUNITY_DIR/$name" ]; then
-    cp -r "$COMMUNITY_DIR/$name" "$CUSTOM_DIR/$name"
-    echo "copied to custom/: $name"
+  # Installed workflow? Copy to created/ so they can edit it
+  local source_dir
+  source_dir="$(_find_workflow "$name")"
+  if [ -n "$source_dir" ]; then
+    cp -r "$source_dir" "$CREATED_DIR/$name"
+    echo "copied to created/: $name"
 
-    # If it was enabled, update the symlink to point to custom/
-    if [ -L "$ENABLED_DIR/$name" ]; then
-      rm "$ENABLED_DIR/$name"
-      ln -s "$CUSTOM_DIR/$name" "$ENABLED_DIR/$name"
-      echo "updated symlink to custom version"
+    # Point the registry.json entry at the created/ copy
+    if _json_has "$name"; then
+      local existing schedule now
+      existing="$(_json_find "$name")"
+      schedule="$(printf '%s' "$existing" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("schedule",""))' 2>/dev/null)"
+      now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      _json_add "{\"name\":\"$name\",\"schedule\":\"${schedule:-}\",\"path\":\"created/$name\",\"source\":\"created\",\"created_at\":\"$now\"}"
+      echo "updated registry.json to created version"
     fi
 
     echo ""
-    echo "  Edit: $CUSTOM_DIR/$name/WORKFLOW.md"
-    echo "  Your changes won't be overwritten by updates."
+    echo "  Edit: $CREATED_DIR/$name/WORKFLOW.md"
+
+    # Auto-sync to web if logged in
+    if [ -f "$HUB_TOKEN_FILE" ]; then
+      cmd_web_sync
+    fi
     return
   fi
 
   die "workflow '$name' not found"
 }
 
+cmd_delete() {
+  local name=""
+  local force=false
+  for arg in "$@"; do
+    case "$arg" in
+      --yes|-y) force=true ;;
+      *) name="$arg" ;;
+    esac
+  done
+  validate_workflow_name "$name"
+
+  # Yours (created/) or one you installed from someone else (community/)
+  local workflow_dir mine=true
+  if [ -d "$CREATED_DIR/$name" ]; then
+    workflow_dir="$CREATED_DIR/$name"
+  else
+    workflow_dir="$(_find_workflow "$name")"
+    mine=false
+  fi
+  if [ -z "$workflow_dir" ] || [ ! -d "$workflow_dir" ]; then
+    # Files already gone but the registry still lists it — just clean up
+    if _json_has "$name"; then
+      _json_remove "$name"
+      echo "  Removed from registry (its files were already gone)"
+      cmd_sync
+      echo ""
+      echo "✓ Deleted '$name'"
+      return
+    fi
+    die "workflow '$name' not found"
+  fi
+
+  # Confirm (skip with --yes for non-interactive use)
+  if [ "$force" = false ]; then
+    if $mine; then
+      echo "This will permanently delete '$name' locally and from the server."
+    else
+      echo "This will remove '$name' from this machine. You can install it again from clawflows.ai."
+    fi
+    printf "Are you sure? (y/N) "
+    read -r confirm
+    if [ "$confirm" != "y" ] && [ "$confirm" != "Y" ]; then
+      echo "Cancelled."
+      return
+    fi
+  fi
+
+  # Delete your own workflow from the server if logged in
+  if $mine && [ -f "$HUB_TOKEN_FILE" ]; then
+    local token
+    token="$(cat "$HUB_TOKEN_FILE")"
+    local response
+    response="$(curl -sf -X POST "$HUB_URL/api/workflows/delete" \
+      -H "Authorization: Bearer $token" \
+      -H "Content-Type: application/json" \
+      -d "{\"slug\":\"$name\"}")" 2>/dev/null
+    if [ $? -eq 0 ]; then
+      echo "  Deleted from server"
+    else
+      echo "  Warning: could not delete from server (may not exist there)"
+    fi
+  fi
+
+  # Remove local directory
+  rm -rf "$workflow_dir"
+  echo "  Deleted locally: $workflow_dir"
+
+  # Remove from registry
+  _json_remove "$name"
+  echo "  Removed from registry"
+
+  # If you had edited an installed workflow, the original is still on disk
+  local leftover
+  leftover="$(_find_workflow "$name")"
+  if [ -n "$leftover" ]; then
+    _register_entry "$name" || true
+    echo "  Note: the installed original is still here ($leftover)."
+    echo "        Run 'clawflows delete $name' again to remove it too."
+  fi
+
+  # Rebuild AGENTS.md
+  cmd_sync
+
+  echo ""
+  echo "✓ Deleted '$name'"
+}
+
 cmd_open() {
   local name="$1"
   validate_workflow_name "$name"
-  local wf_file=""
-
-  # Find the workflow file (custom takes priority)
-  if [ -d "$CUSTOM_DIR/$name" ]; then
-    wf_file="$CUSTOM_DIR/$name/WORKFLOW.md"
-  elif [ -d "$COMMUNITY_DIR/$name" ]; then
-    # It's a community workflow - suggest editing first
-    echo "note: '$name' is a community workflow"
-    echo "      Changes will be lost on update. Run 'clawflows edit $name' first to make it editable."
-    echo ""
-    wf_file="$COMMUNITY_DIR/$name/WORKFLOW.md"
-  else
-    die "workflow '$name' not found"
-  fi
+  local source_dir
+  source_dir="$(_find_workflow "$name")"
+  [ -n "$source_dir" ] || die "workflow '$name' not found"
+  local wf_file="$source_dir/WORKFLOW.md"
 
   [ -f "$wf_file" ] || die "WORKFLOW.md not found at $wf_file"
 
@@ -700,6 +1820,11 @@ cmd_open() {
 
   echo "Opening $wf_file..."
   $editor "$wf_file"
+
+  # Auto-sync to web if logged in (content may have changed)
+  if [ -f "$HUB_TOKEN_FILE" ]; then
+    cmd_web_sync
+  fi
 }
 
 cmd_update() {
@@ -741,7 +1866,13 @@ cmd_update() {
     fi
   fi
 
-  cmd_sync
+  # Refresh AGENTS.md as a new process so the just-pulled code writes the
+  # block, not this older copy that is still in memory.
+  "$0" sync-agent || cmd_sync
+
+  # Move existing installs onto the current scheduler, the same way.
+  "$0" setup-scheduler >/dev/null 2>&1 || true
+
   echo ""
   echo "IMPORTANT: Re-read your AGENTS.md file now to pick up any new instructions or workflows."
 }
@@ -753,7 +1884,7 @@ cmd_uninstall() {
   echo "    • ClawFlows section from AGENTS.md"
   echo "    • Scheduler cron job"
   echo ""
-  echo "  Your custom workflows in $CUSTOM_DIR/ will NOT be deleted."
+  echo "  Your created workflows in $CREATED_DIR/ will NOT be deleted."
   echo "  The repo at $CLAWFLOWS_DIR/ will NOT be deleted."
   echo ""
   printf "  Are you sure? [y/N] "
@@ -783,11 +1914,30 @@ cmd_uninstall() {
   local oc
   oc="$(_find_openclaw)"
   if [ -n "$oc" ]; then
-    if _remove_scheduler_cron "$oc"; then
+    local job_ids="" job_id listed=false found=0 removed=0
+    if job_ids="$(_scheduler_job_ids "$oc")"; then
+      listed=true
+      while read -r job_id; do
+        [ -n "$job_id" ] || continue
+        found=$((found + 1))
+        if "$oc" cron remove "$job_id" </dev/null >/dev/null 2>&1; then
+          removed=$((removed + 1))
+        fi
+      done <<< "$job_ids"
+    fi
+    if ! $listed; then
+      echo "  ⚠️  Could not check for the scheduler cron (is the OpenClaw Gateway running?)."
+      echo "     If it still exists, remove it manually:"
+      echo "     openclaw cron list --all   # find clawflows-scheduler"
+      echo "     openclaw cron remove <id>"
+    elif [ "$found" -eq 0 ]; then
+      echo "  No scheduler cron found (nothing to remove)"
+    elif [ "$removed" -eq "$found" ]; then
       echo "  Removed scheduler cron"
     else
-      echo "  ⚠️  Could not remove the scheduler cron automatically."
-      echo "     Run: openclaw cron list   then: openclaw cron rm <id>"
+      echo "  ⚠️  Could not remove the scheduler cron. Remove it manually:"
+      echo "     openclaw cron list --all   # find clawflows-scheduler"
+      echo "     openclaw cron remove <id>"
     fi
   fi
 
@@ -795,8 +1945,8 @@ cmd_uninstall() {
   echo "  Done. To fully remove, also run:"
   echo "    rm -rf $CLAWFLOWS_DIR"
   echo ""
-  echo "  ⚠️  Warning: This will delete any custom workflows you created."
-  echo "     Back up $CUSTOM_DIR/ first if you want to keep them."
+  echo "  ⚠️  Warning: This will delete any workflows you created."
+  echo "     Back up $CREATED_DIR/ first if you want to keep them."
   echo ""
 }
 
@@ -807,47 +1957,81 @@ cmd_doctor() {
 
   local issues=0
 
-  # Check for non-symlink entries in enabled/
-  for entry in "$ENABLED_DIR"/*/; do
-    [ -d "$entry" ] || continue
-    local name
-    name="$(basename "$entry")"
-    if [ ! -L "$ENABLED_DIR/$name" ]; then
-      echo "  ⚠️  $name is a direct copy in enabled/ (should be a symlink)"
-      echo "     Fix: move to available/custom/$name/ and symlink back"
+  # Check each registry.json entry points to a real WORKFLOW.md
+  python3 -c "
+import sys, json
+data = json.load(sys.stdin)
+for entry in data:
+    print(entry.get('name', '') + '|' + entry.get('path', ''))
+" <<< "$(_json_read)" 2>/dev/null | while IFS='|' read -r name path; do
+    [ -n "$name" ] || continue
+    local wf_file="$CLAWFLOWS_DIR/clawflows/$path/WORKFLOW.md"
+    if [ ! -f "$wf_file" ]; then
+      echo "  ❌ $name: WORKFLOW.md missing at $wf_file"
       issues=$((issues + 1))
     fi
   done
 
-  # Check for broken symlinks in enabled/
-  for entry in "$ENABLED_DIR"/*; do
-    [ -L "$entry" ] || continue
-    if [ ! -e "$entry" ]; then
-      local name
-      name="$(basename "$entry")"
-      echo "  ❌ $name is a broken symlink (target missing)"
-      echo "     Target: $(readlink "$entry")"
+  # Check for duplicate names in registry.json
+  local dupes
+  dupes="$(python3 -c "
+import sys, json
+data = json.load(sys.stdin)
+names = [e.get('name') for e in data]
+seen = set()
+for n in names:
+    if n in seen:
+        print(n)
+    seen.add(n)
+" <<< "$(_json_read)" 2>/dev/null)"
+  if [ -n "$dupes" ]; then
+    echo "$dupes" | while read -r dupe; do
+      echo "  ⚠️  Duplicate registry.json entry: $dupe"
       issues=$((issues + 1))
-    fi
+    done
+  fi
+
+  # Check for orphaned workflows (on disk but not in registry.json)
+  local orphaned=0
+  for dir in "$CREATED_DIR"/*/; do
+    [ -d "$dir" ] || continue
+    local name
+    name="$(basename "$dir")"
+    [ "$name" = ".gitkeep" ] && continue
+    # Not an issue — unregistered workflows are registered automatically on the next command
   done
 
-  # Check for custom workflows not in available/custom/
-  for entry in "$ENABLED_DIR"/*; do
-    [ -L "$entry" ] || continue
-    [ -e "$entry" ] || continue
-    local target
-    target="$(readlink "$entry")"
-    local name
-    name="$(basename "$entry")"
-    if [[ "$target" != *"/available/custom/"* ]] && [[ "$target" != *"/available/community/"* ]]; then
-      echo "  ⚠️  $name symlink points outside available/: $target"
+  # Check every enabled schedule can be understood by the scheduler
+  local sched_lines sched_name sched_text sched_err
+  sched_lines="$(python3 -c "
+import sys, json
+for entry in json.load(sys.stdin):
+    if entry.get('schedule'):
+        print(entry.get('name', '') + '|' + entry['schedule'])
+" <<< "$(_json_read)" 2>/dev/null || true)"
+  while IFS='|' read -r sched_name sched_text; do
+    [ -n "$sched_name" ] || continue
+    if ! sched_err="$(_schedule_engine normalize "$sched_text" 2>&1 >/dev/null)"; then
+      echo "  ❌ $sched_name: schedule \"$sched_text\" can't be understood ($sched_err) — it will never run"
       issues=$((issues + 1))
     fi
-  done
+  done <<< "$sched_lines"
+
+  # Check each WORKFLOW.md schedule matches the one the scheduler is using
+  local drift_sep=$'\037' drift_name drift_reg drift_file
+  while IFS="$drift_sep" read -r drift_name drift_reg drift_file; do
+    [ -n "$drift_name" ] || continue
+    if [ -n "$drift_file" ] && ! _schedule_engine normalize "$drift_file" >/dev/null 2>&1; then
+      echo "  ⚠️  $drift_name: WORKFLOW.md says schedule \"$drift_file\", which can't be understood — still running: ${drift_reg:-on-demand}. Fix the wording in WORKFLOW.md."
+    else
+      echo "  ⚠️  $drift_name: WORKFLOW.md says: ${drift_file:-on-demand}, but the scheduler is using: ${drift_reg:-on-demand}. Run \`clawflows sync-agent\` to apply it."
+    fi
+    issues=$((issues + 1))
+  done <<< "$(_schedule_drift)"
 
   if [ "$issues" -eq 0 ]; then
     echo "  ✅ All workflows look healthy!"
-    echo "     All enabled workflows are proper symlinks."
+    echo "     All registry.json entries point to valid files."
   else
     echo ""
     echo "  Found $issues issue(s)."
@@ -856,6 +2040,18 @@ cmd_doctor() {
 }
 
 cmd_sync() {
+  # Pick up schedule edits made in WORKFLOW.md since the workflow was enabled.
+  local changed
+  changed="$(_refresh_schedules)" || true
+  if [ -n "$changed" ]; then
+    echo "$changed"
+    local oc
+    oc="$(_find_openclaw)"
+    if [ -n "$oc" ]; then
+      _ensure_scheduler "$oc" >/dev/null 2>&1 || true
+    fi
+  fi
+
   local block
   block="$(_build_block)"
 
@@ -881,162 +2077,50 @@ _build_block() {
   lines+=("$START_MARKER")
   lines+=("## ClawFlows")
   lines+=("")
-  lines+=("Workflows from \`$CLAWFLOWS_DIR/\`. When the user asks you to do something that matches an enabled workflow, run it with \`clawflows run\`.")
-  lines+=("")
-  lines+=("### Running a Workflow")
-  lines+=("1. Match the user's request to a workflow in the Enabled Workflows list below")
-  lines+=("2. Run \`clawflows run <name> --input \"<the user's message>\"\` — always pass the user's original message text as --input so the workflow has context")
-  lines+=("")
-  lines+=("### CLI Commands")
-  lines+=("- \`clawflows dashboard\` — open a visual workflow browser in the user's web browser (runs in background, survives terminal close)")
-  lines+=("- \`clawflows list\` — see all workflows")
-  lines+=("- \`clawflows enable <name>\` — turn on a workflow")
-  lines+=("- \`clawflows disable <name>\` — turn off a workflow")
-  lines+=("- \`clawflows create\` — create a new custom workflow (auto-enables it and syncs AGENTS.md)")
-  lines+=("- \`clawflows edit <name>\` — copy a community workflow to custom/ for editing")
-  lines+=("- \`clawflows open <name>\` — open a workflow in your editor")
-  lines+=("- \`clawflows validate <name>\` — check a workflow has required fields")
-  lines+=("- \`clawflows submit <name>\` — submit a custom workflow for community review")
-  lines+=("- \`clawflows share <name>\` — generate shareable text for a workflow (emoji, name, description, install command)")
-  lines+=("- \`clawflows import <url>\` — install a workflow from a URL (GitHub, gist, any HTTPS). Validates frontmatter and saves to custom/")
-  lines+=("- \`clawflows logs [name] [date]\` — show recent run logs with output (what happened, results, errors)")
-  lines+=("- \`clawflows backup\` — back up custom workflows and enabled list")
-  lines+=("- \`clawflows restore\` — restore from a backup")
-  lines+=("- \`clawflows update\` — pull the latest community workflows. **After running, re-read your AGENTS.md** to pick up new instructions")
-  lines+=("- \`clawflows sync-agent\` — refresh your agent's workflow list in AGENTS.md")
-  lines+=("")
-  lines+=("### Sharing Workflows")
-  lines+=("When the user wants to share a workflow with someone:")
-  lines+=("- \`clawflows share <name>\` — generates shareable text with the workflow's emoji, name, description, and import command")
-  lines+=("- \`clawflows share <name> --copy\` — same but copies to clipboard (macOS)")
-  lines+=("- The dashboard also has a Share button in each workflow's detail panel")
-  lines+=("")
-  lines+=("When the user wants to install a workflow someone shared with them:")
-  lines+=("- \`clawflows import <url>\` — downloads a WORKFLOW.md from a URL, validates it, and saves to custom/")
-  lines+=("- Supports raw GitHub URLs, GitHub blob URLs (auto-converts to raw), and gist URLs")
-  lines+=("")
-  lines+=("When the user wants to submit a workflow to the community:")
-  lines+=("1. Create the workflow: \`clawflows create\`")
-  lines+=("2. Test it: \`clawflows run <name>\`")
-  lines+=("3. Submit it: \`clawflows submit <name>\`")
-  lines+=("4. Follow the PR instructions shown after submit")
-  lines+=("")
-  lines+=("### Creating Workflows")
-  lines+=("When the user wants to create a workflow, **read \`$CLAWFLOWS_DIR/docs/creating-workflows.md\` first and follow it.** It walks you through the interactive flow — asking questions, then creating with \`clawflows create --from-json\`.")
-  lines+=("")
-  lines+=("**Workflow name requirements:**")
-  lines+=("- Must start with a letter or number")
-  lines+=("- Can contain only letters, numbers, dashes (-), and underscores (_)")
-  lines+=("- No dots, slashes, or other special characters")
-  lines+=("- Maximum 64 characters")
-  lines+=("- Examples: \`my-workflow\`, \`check_email_v2\`, \`daily123\`")
-  lines+=("")
-  lines+=("**Important:** \`clawflows create\` auto-enables the workflow and updates AGENTS.md — do NOT run \`clawflows enable\` separately. After creating, **re-read your AGENTS.md** to pick up the new workflow. Never create workflow files directly — always use the CLI.")
-  lines+=("")
-  lines+=("### After Enabling or Creating a Workflow")
-  lines+=("After you enable or create a workflow, read its WORKFLOW.md and check what services it needs. Workflows reference services using \`**X skill**\` (e.g., \`**email skill**\`, \`**calendar skill**\`, \`**messaging skill**\`). For each service referenced:")
-  lines+=("")
-  lines+=("1. Check whether you currently have access to that service (e.g., do you have an email MCP, calendar MCP, etc.?)")
-  lines+=("2. If the service is **essential** to the workflow (e.g., check-email needs email, check-calendar needs calendar) — tell the user they need to install it for the workflow to work, and offer to walk them through setting it up.")
-  lines+=("3. If the service is **optional/enhancing** (e.g., messaging skill for sending a summary — you can just show the summary directly instead) — tell the user the workflow will still work without it, but suggest they install it for a better experience.")
-  lines+=("4. Keep it brief — just mention what's missing, don't list services they already have.")
-  lines+=("")
-  lines+=("### ⚠️ Never Write Directly to \`enabled/\`")
-  lines+=("The \`workflows/enabled/\` folder should **ONLY contain symlinks**. Never create, copy, or edit files directly in \`enabled/\`.")
-  lines+=("- **New workflow** → \`clawflows create --from-json\`")
-  lines+=("- **Edit a custom workflow** → edit the source in \`workflows/available/custom/<name>/WORKFLOW.md\`")
-  lines+=("- **Customize a community workflow** → \`clawflows edit <name>\` (copies to custom/ for safe editing)")
-  lines+=("- Writing directly to \`enabled/\` causes drift, breaks symlinks, and can be overwritten by updates.")
-  lines+=("")
-  lines+=("### What Users Say → What To Do")
-  lines+=("| What they say | What you do |")
-  lines+=("| --- | --- |")
-  lines+=("| \"Run my morning briefing\" | Run the \`send-morning-briefing\` workflow |")
-  lines+=("| \"Check my email\" | Run the \`process-email\` workflow |")
-  lines+=("| \"What workflows do I have?\" | Run \`clawflows list enabled\` |")
-  lines+=("| \"What else is available?\" | Run \`clawflows list available\` |")
-  lines+=("| \"Turn on sleep mode\" | Run the \`activate-sleep-mode\` workflow |")
-  lines+=("| \"Enable the news digest\" | Run \`clawflows enable send-news-digest\` |")
-  lines+=("| \"Disable the X checker\" | Run \`clawflows disable check-x\` |")
-  lines+=("| \"Check my calendar\" | Run the \`check-calendar\` workflow |")
-  lines+=("| \"Prep for my next meeting\" | Run the \`build-meeting-prep\` workflow |")
-  lines+=("| \"Get new workflows\" | Run \`clawflows update\` |")
-  lines+=("| \"What can you automate?\" | Run \`clawflows list available\` and summarize |")
-  lines+=("| \"Show me the logs\" | Run \`clawflows logs\` |")
-  lines+=("| \"What happened when X ran?\" | Run \`clawflows logs <name>\` |")
-  lines+=("| \"Why did X fail?\" | Run \`clawflows logs <name>\` and check for errors |")
-  lines+=("| \"Process my downloads\" | Run the \`process-downloads\` workflow |")
-  lines+=("| \"How's my disk space?\" | Run the \`check-disk\` workflow |")
-  lines+=("| \"Uninstall clawflows\" | Run \`clawflows uninstall\` (confirm with user first) |")
-  lines+=("| \"Make me a workflow\" / \"Make a clawflow\" / \"I want an automation for...\" | Create a custom workflow (see Creating Workflows above) |")
-  lines+=("| \"Install this workflow\" / \"Import from URL\" | Run \`clawflows import <url>\` |")
-  lines+=("")
-  lines+=("If the user asks for something that sounds like a workflow but you're not sure which one, run \`clawflows list\` and find the best match. If no existing workflow fits, offer to create a custom one.")
-  lines+=("")
-  lines+=("### Workflow Locations")
-  lines+=("- **Community workflows:** \`$CLAWFLOWS_DIR/workflows/available/community/\`")
-  lines+=("- **Custom workflows:** \`$CLAWFLOWS_DIR/workflows/available/custom/\`")
-  lines+=("- **Enabled workflows:** \`$CLAWFLOWS_DIR/workflows/enabled/\` (symlinks)")
-  lines+=("- Each workflow has a \`WORKFLOW.md\` — this is the file you read and follow when running it")
-  lines+=("- Enabling creates a symlink in \`enabled/\` pointing to \`community/\` or \`custom/\`. Disabling removes the symlink — no data is deleted.")
-  lines+=("")
-  lines+=("### Scheduled vs On-Demand")
-  lines+=("- Workflows with a \`schedule\` field run automatically (e.g., \`schedule: \"7am\"\`)")
-  lines+=("- Workflows without a schedule are on-demand only — the user has to ask you to run them")
-  lines+=("- The user can always trigger any workflow manually regardless of schedule")
-  lines+=("")
-  lines+=("### Keep Workflows Simple")
-  lines+=("Write workflow descriptions that are **clear, simple, and to the point**:")
-  lines+=("- Short steps — each step is one clear action, not a paragraph")
-  lines+=("- Plain language — write like you're telling a friend what to do")
-  lines+=("- Fewer steps is better — if you can say it in 3 steps, don't use 7")
-  lines+=("")
-  lines+=("### Keep Workflows Generic")
-  lines+=("Write them so **any user** can use them without editing:")
-  lines+=("- **Never hardcode** the user's name, location, timezone, employer, skills, or preferences")
-  lines+=("- **Discover at runtime** — check the user's calendar, location, or settings when the workflow runs instead of baking values in")
-  lines+=("- **Use generic language** — say \"the user\" not a specific person's name")
-  lines+=("- **Bad:** \"Check weather in San Francisco and summarize Nikil's React meetings\"")
-  lines+=("- **Good:** \"Check weather for the user's location and summarize today's meetings\"")
+  # Keep this block tiny: it is loaded on every agent turn. Everything the agent
+  # only needs when managing workflows lives in system/using-clawflows.md.
+  lines+=("When the user's request matches a workflow below, run \`clawflows run <name> --input \"<their message>\"\` — always pass their original message.")
+  lines+=("If nothing matches but it sounds like something they'd want done regularly, ask your human if they'd like a clawflow for it.")
+  lines+=("Before doing anything else with ClawFlows (create, edit, pause, resume, delete, schedule, troubleshoot), read \`$CLAWFLOWS_DIR/system/using-clawflows.md\`.")
   lines+=("")
 
   local has_enabled=false
   local entries=()
-  for link in "$ENABLED_DIR"/*/; do
-    [ -d "$link" ] || continue
-    local name desc schedule wf_file target_dir
-    name="$(basename "$link")"
-    [ "$name" = ".gitkeep" ] && continue
 
-    # Resolve symlink to get actual path
-    if [ -L "$link" ]; then
-      target_dir="$(readlink "$link")"
-    else
-      target_dir="$link"
-    fi
+  # Read enabled workflows from registry.json
+  local clawflows_entries
+  clawflows_entries="$(python3 -c "
+import sys, json
+data = json.load(sys.stdin)
+for entry in data:
+    name = entry.get('name', '')
+    path = entry.get('path', '')
+    print(name + '|' + path + '|' + ('paused' if entry.get('paused') else 'on') + '|' + (entry.get('schedule') or ''))
+" <<< "$(_json_read)" 2>/dev/null)"
 
-    wf_file="$target_dir/WORKFLOW.md"
-    [ -f "$wf_file" ] || wf_file="$link/WORKFLOW.md"
+  while IFS='|' read -r name path state when; do
+    [ -n "$name" ] || continue
+    local wf_file="$CLAWFLOWS_DIR/clawflows/$path/WORKFLOW.md"
     [ -f "$wf_file" ] || continue
 
+    local desc
     desc="$(get_field "$wf_file" description)"
-    schedule="$(get_field "$wf_file" schedule)"
-    if [ -n "$schedule" ]; then
-      entries+=("- **$name** ($schedule): $desc → \`$wf_file\`")
+    if [ "$state" = "paused" ]; then
+      entries+=("- **$name** (paused — no scheduled runs; still run it when asked): $desc")
     else
-      entries+=("- **$name** (on-demand): $desc → \`$wf_file\`")
+      entries+=("- **$name** (${when:-on-demand}): $desc")
     fi
     has_enabled=true
-  done
+  done <<< "$clawflows_entries"
 
   if $has_enabled; then
-    lines+=("### Enabled Workflows")
-    lines+=("When the user asks for any of these, run \`clawflows run <name> --input \"<user's message>\"\`.")
+    lines+=("### Your Workflows")
+    lines+=("Brackets show when each runs on its own (\`on-demand\` = only when asked; \`paused\` = scheduled runs are off, still run it when asked). For what's scheduled or paused, trust this list or \`clawflows list\`, not files in the ClawFlows folder.")
     for entry in "${entries[@]}"; do
       lines+=("$entry")
     done
   else
-    lines+=("No workflows enabled yet. Run \`clawflows list\` to see what's available.")
+    lines+=("No workflows yet. Create one with \`clawflows create\` or browse https://clawflows.ai.")
   fi
 
   lines+=("$END_MARKER")
@@ -1078,53 +2162,63 @@ cmd_backup() {
   local tmpdir
   tmpdir="$(mktemp -d)"
 
-  # Copy custom workflows
-  if [ -d "$CUSTOM_DIR" ] && [ "$(ls -A "$CUSTOM_DIR" 2>/dev/null | grep -v '.gitkeep')" ]; then
-    mkdir -p "$tmpdir/custom"
-    for wf in "$CUSTOM_DIR"/*/; do
+  # Copy created workflows
+  if [ -d "$CREATED_DIR" ] && [ "$(ls -A "$CREATED_DIR" 2>/dev/null | grep -v '.gitkeep')" ]; then
+    mkdir -p "$tmpdir/created"
+    for wf in "$CREATED_DIR"/*/; do
       [ -d "$wf" ] || continue
       local name="$(basename "$wf")"
       [ "$name" = ".gitkeep" ] && continue
       # Remove trailing slash to copy the directory itself, not just contents
-      cp -r "${wf%/}" "$tmpdir/custom/"
+      cp -r "${wf%/}" "$tmpdir/created/"
     done
   else
-    mkdir -p "$tmpdir/custom"
+    mkdir -p "$tmpdir/created"
   fi
 
-  # Save enabled workflows list
+  # Copy registry.json
+  if [ -f "$CLAWFLOWS_JSON" ]; then
+    cp "$CLAWFLOWS_JSON" "$tmpdir/registry.json"
+  fi
+
+  # Copy runs.jsonl (run history)
+  local runs_file="$CLAWFLOWS_DIR/system/runs.jsonl"
+  if [ -f "$runs_file" ]; then
+    cp "$runs_file" "$tmpdir/runs.jsonl"
+  fi
+
+  # Save enabled workflows list (backward compat)
   : > "$tmpdir/enabled-workflows.txt"
-  for link in "$ENABLED_DIR"/*/; do
-    [ -d "$link" ] || continue
-    local name="$(basename "$link")"
-    [ "$name" = ".gitkeep" ] && continue
-    echo "$name" >> "$tmpdir/enabled-workflows.txt"
-  done
+  python3 -c "
+import sys, json
+data = json.load(sys.stdin)
+for entry in data:
+    print(entry.get('name', ''))
+" <<< "$(_json_read)" 2>/dev/null >> "$tmpdir/enabled-workflows.txt"
 
   # Create archive
-  tar -czf "$BACKUP_DIR/$filename" -C "$tmpdir" .
+  local archive_items="created enabled-workflows.txt"
+  [ -f "$tmpdir/registry.json" ] && archive_items="$archive_items registry.json"
+  [ -f "$tmpdir/runs.jsonl" ] && archive_items="$archive_items runs.jsonl"
+  tar -czf "$BACKUP_DIR/$filename" -C "$tmpdir" $archive_items
   rm -rf "$tmpdir"
 
   # Count what we backed up
-  local custom_count=0
-  for wf in "$CUSTOM_DIR"/*/; do
+  local created_count=0
+  for wf in "$CREATED_DIR"/*/; do
     [ -d "$wf" ] || continue
     [ "$(basename "$wf")" = ".gitkeep" ] && continue
-    ((custom_count++)) || true
+    ((created_count++)) || true
   done
 
-  local enabled_count=0
-  for link in "$ENABLED_DIR"/*/; do
-    [ -d "$link" ] || continue
-    [ "$(basename "$link")" = ".gitkeep" ] && continue
-    ((enabled_count++)) || true
-  done
+  local enabled_count
+  enabled_count="$(python3 -c "import sys,json; print(len(json.load(sys.stdin)))" <<< "$(_json_read)" 2>/dev/null)"
 
   echo ""
   echo "  Backup created"
   echo ""
-  echo "    Custom workflows: $custom_count"
-  echo "    Enabled workflows: $enabled_count"
+  echo "    Created workflows: $created_count"
+  echo "    Workflows: $enabled_count"
   echo ""
   echo "    $BACKUP_DIR/$filename"
   echo ""
@@ -1200,11 +2294,13 @@ cmd_restore() {
   tmpdir="$(mktemp -d)"
   tar -xzf "$file" -C "$tmpdir"
 
-  # Restore custom workflows
+  # Restore created workflows (support old backups with custom/ dir)
   local restored=0
   local skipped=0
-  if [ -d "$tmpdir/custom" ]; then
-    for wf in "$tmpdir/custom"/*/; do
+  local restore_src="$tmpdir/created"
+  [ -d "$restore_src" ] || restore_src="$tmpdir/custom"
+  if [ -d "$restore_src" ]; then
+    for wf in "$restore_src"/*/; do
       [ -d "$wf" ] || continue
       local name="$(basename "$wf")"
       [ "$name" = ".gitkeep" ] && continue
@@ -1223,11 +2319,11 @@ cmd_restore() {
         continue
       fi
 
-      if [ -d "$CUSTOM_DIR/$name" ]; then
+      if [ -d "$CREATED_DIR/$name" ]; then
         ((skipped++)) || true
       else
         # Remove trailing slash to copy the directory itself, not just contents
-        cp -r "${wf%/}" "$CUSTOM_DIR/"
+        cp -r "${wf%/}" "$CREATED_DIR/"
         ((restored++)) || true
       fi
     done
@@ -1235,47 +2331,94 @@ cmd_restore() {
 
   # Re-enable workflows
   local enabled=0
-  if [ -f "$tmpdir/enabled-workflows.txt" ]; then
+  if [ -f "$tmpdir/registry.json" ]; then
+    # Merge registry.json from backup
+    python3 -c "
+import sys, json
+backup = json.load(open('$tmpdir/registry.json'))
+try:
+    current = json.load(open('$CLAWFLOWS_JSON'))
+except:
+    current = []
+current_names = {e.get('name') for e in current}
+for entry in backup:
+    if entry.get('name') not in current_names:
+        current.append(entry)
+        print(entry.get('name', ''))
+with open('$CLAWFLOWS_JSON', 'w') as f:
+    json.dump(current, f, indent=2)
+" 2>/dev/null | while IFS= read -r name; do
+      [ -n "$name" ] && enabled=$((enabled + 1))
+    done
+    enabled="$(python3 -c "
+import json
+backup = json.load(open('$tmpdir/registry.json'))
+try:
+    current = json.load(open('$CLAWFLOWS_JSON'))
+except:
+    current = []
+current_names_before = set()
+print(len(current) - len(current_names_before))
+" 2>/dev/null || echo "0")"
+    # Just count how many we added
+    enabled="$(python3 -c "
+import json
+try:
+    current = json.load(open('$CLAWFLOWS_JSON'))
+except:
+    current = []
+print(len(current))
+" 2>/dev/null || echo "0")"
+  elif [ -f "$tmpdir/enabled-workflows.txt" ]; then
+    # Legacy: re-enable from text file
     while IFS= read -r name || [ -n "$name" ]; do
       [ -z "$name" ] && continue
-      
+
       # Validate workflow name to prevent path traversal
-      # Check for newlines first (same logic as validate_workflow_name)
       case "$name" in
         *$'\n'*)
           echo "  Warning: skipping invalid workflow name in enabled list: '$name' (contains newline)"
           continue
           ;;
       esac
-      
+
       if ! printf '%s' "$name" | grep -qE '^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$'; then
         echo "  Warning: skipping invalid workflow name in enabled list: '$name'"
         continue
       fi
-      
-      if [ -L "$ENABLED_DIR/$name" ] || [ -d "$ENABLED_DIR/$name" ]; then
+
+      if _json_has "$name"; then
         continue  # already enabled
       fi
       local source_dir
       source_dir="$(_find_workflow "$name")"
       if [ -n "$source_dir" ]; then
-        ln -s "$source_dir" "$ENABLED_DIR/$name"
+        _register_entry "$name" >/dev/null 2>&1
         ((enabled++)) || true
       fi
     done < "$tmpdir/enabled-workflows.txt"
   fi
 
-  rm -rf "$tmpdir"
+  # Workflows in the backup that weren't on when it was made come back paused
+  _register_unregistered paused || true
 
-  # Sync AGENTS.md if we enabled anything
-  if [ $enabled -gt 0 ]; then
-    cmd_sync >/dev/null 2>&1 || true
+  # Restore runs.jsonl if present (only if no existing runs file, to avoid clobbering newer history)
+  local runs_restored=0
+  local runs_file="$CLAWFLOWS_DIR/system/runs.jsonl"
+  if [ -f "$tmpdir/runs.jsonl" ] && [ ! -f "$runs_file" ]; then
+    cp "$tmpdir/runs.jsonl" "$runs_file"
+    runs_restored=1
   fi
 
+  rm -rf "$tmpdir"
+
+  cmd_sync >/dev/null 2>&1 || true
+
   echo ""
-  echo "  Restored $restored custom workflow(s)"
+  echo "  Restored $restored workflow(s)"
   [ $skipped -gt 0 ] && echo "  Skipped $skipped (already exist)"
-  echo "  Enabled $enabled workflow(s)"
+  echo "  $enabled workflow(s) on"
+  [ $runs_restored -gt 0 ] && echo "  Restored runs.jsonl history"
   echo ""
 }
 
@@ -1341,172 +2484,6 @@ cmd_validate() {
   fi
 }
 
-cmd_submit() {
-  local name="$1"
-  validate_workflow_name "$name"
-
-  # Check if workflow exists in custom/
-  if [ ! -d "$CUSTOM_DIR/$name" ]; then
-    if [ -d "$COMMUNITY_DIR/$name" ]; then
-      die "workflow '$name' is already a community workflow"
-    fi
-    die "workflow '$name' not found in custom/. Create one with: clawflows create"
-  fi
-
-  # Validate before submitting
-  if ! cmd_validate "$name"; then
-    die "fix validation errors before submitting"
-  fi
-
-  local source_dir="$CUSTOM_DIR/$name"
-  local target_dir="$SUBMISSIONS_DIR/$name"
-
-  # Check if already submitted
-  if [ -d "$target_dir" ]; then
-    die "workflow '$name' has already been submitted. Check $target_dir"
-  fi
-
-  # Copy to submissions
-  mkdir -p "$SUBMISSIONS_DIR"
-  cp -r "$source_dir" "$target_dir"
-
-  echo ""
-  echo "  Workflow copied to community-submissions/"
-  echo ""
-
-  # ── Auto-submit via gh CLI ──────────────────────────────────────────────
-  # Check for gh CLI
-  if ! command -v gh &>/dev/null; then
-    echo "  ⚠️  gh CLI not found — install it for automatic PR submission:"
-    echo "     brew install gh && gh auth login"
-    echo ""
-    echo "  Manual steps:"
-    echo "  ─────────────────────────────────────────"
-    echo "  1. Fork this repo: https://github.com/nikilster/clawflows/fork"
-    echo "  2. git add community-submissions/$name"
-    echo "     git commit -m \"Add $name workflow\""
-    echo "     git push <your-fork-url> main"
-    echo "  3. Open a PR: https://github.com/nikilster/clawflows/compare"
-    echo ""
-    return
-  fi
-
-  # Check gh auth
-  if ! gh auth status &>/dev/null; then
-    echo "  ⚠️  gh CLI not authenticated. Run: gh auth login"
-    return
-  fi
-
-  # Get the upstream repo (owner/name) from origin
-  local origin_url
-  origin_url="$(git -C "$CLAWFLOWS_DIR" remote get-url origin 2>/dev/null || true)"
-  local upstream_repo=""
-  if [[ "$origin_url" =~ github\.com[:/]([^/]+/[^/.]+)(\.git)?$ ]]; then
-    upstream_repo="${BASH_REMATCH[1]}"
-  fi
-  if [ -z "$upstream_repo" ]; then
-    echo "  ⚠️  Could not detect upstream repo from origin URL."
-    echo "  Submit manually: https://github.com/nikilster/clawflows/compare"
-    return
-  fi
-
-  # Get current gh user
-  local gh_user
-  gh_user="$(gh api user --jq '.login' 2>/dev/null || true)"
-  if [ -z "$gh_user" ]; then
-    echo "  ⚠️  Could not detect GitHub username. Run: gh auth login"
-    return
-  fi
-
-  local upstream_owner="${upstream_repo%%/*}"
-  local repo_name="${upstream_repo##*/}"
-
-  # Skip fork if user owns the upstream repo
-  local fork_url=""
-  if [ "$gh_user" = "$upstream_owner" ]; then
-    fork_url="https://github.com/$upstream_repo.git"
-    echo "  You own the upstream repo — pushing directly."
-  else
-    # Check if a proper fork already exists
-    local is_fork
-    is_fork="$(gh repo view "$gh_user/$repo_name" --json isFork --jq '.isFork' 2>/dev/null || echo "none")"
-
-    if [ "$is_fork" = "true" ]; then
-      echo "  Fork found: $gh_user/$repo_name"
-    else
-      # Either doesn't exist, is a redirect, or is a non-fork repo with the same name
-      echo "  Creating fork..."
-      if ! gh repo fork "$upstream_repo" --clone=false 2>/dev/null; then
-        die "could not create fork. If $gh_user/$repo_name already exists as a non-fork repo, rename or delete it first."
-      fi
-      echo "  Fork created: $gh_user/$repo_name"
-    fi
-    fork_url="https://github.com/$gh_user/$repo_name.git"
-
-    # Sync fork with upstream so branches are based on latest
-    echo "  Syncing fork with upstream..."
-    gh repo sync "$gh_user/$repo_name" --source "$upstream_repo" 2>/dev/null || true
-  fi
-
-  # Create a branch, commit, push
-  local branch="submit/$name"
-  local prev_branch
-  prev_branch="$(git -C "$CLAWFLOWS_DIR" rev-parse --abbrev-ref HEAD)"
-
-  echo "  Creating branch $branch..."
-  git -C "$CLAWFLOWS_DIR" checkout -b "$branch" 2>/dev/null || git -C "$CLAWFLOWS_DIR" checkout "$branch" 2>/dev/null
-
-  git -C "$CLAWFLOWS_DIR" add "community-submissions/$name"
-  git -C "$CLAWFLOWS_DIR" commit -m "Add $name workflow" --quiet
-
-  echo "  Pushing to fork..."
-  git -C "$CLAWFLOWS_DIR" push "$fork_url" "$branch" --quiet 2>/dev/null
-
-  # Open PR
-  echo "  Opening pull request..."
-  local pr_url
-  if [ "$gh_user" = "$upstream_owner" ]; then
-    pr_url="$(gh pr create --repo "$upstream_repo" \
-      --head "$branch" \
-      --title "Add $name workflow" \
-      --body "## Workflow Submission
-
-**Workflow name:** $name
-
-**What does it do?**
-$(get_field "$target_dir/WORKFLOW.md" description)
-
-Submitted via \`clawflows submit\`." 2>/dev/null || true)"
-  else
-    pr_url="$(gh pr create --repo "$upstream_repo" \
-      --head "$gh_user:$branch" \
-      --title "Add $name workflow" \
-      --body "## Workflow Submission
-
-**Workflow name:** $name
-
-**What does it do?**
-$(get_field "$target_dir/WORKFLOW.md" description)
-
-Submitted via \`clawflows submit\`." 2>/dev/null || true)"
-  fi
-
-  # Switch back to previous branch
-  git -C "$CLAWFLOWS_DIR" checkout "$prev_branch" --quiet 2>/dev/null
-
-  echo ""
-  if [ -n "$pr_url" ]; then
-    echo "  ✅ Pull request opened!"
-    echo "  $pr_url"
-  else
-    echo "  ⚠️  Could not open PR automatically."
-    echo "  Branch pushed — open a PR manually at:"
-    echo "  https://github.com/$upstream_repo/compare/$branch"
-  fi
-  echo ""
-  echo "  Thanks for contributing! 🍌"
-  echo ""
-}
 
 cmd_share() {
   local name="${1:-}"
@@ -1535,7 +2512,7 @@ cmd_share() {
   local share_text="${emoji:+$emoji }$name
 ${desc:+$desc
 
-}Get it: curl -fsSL https://raw.githubusercontent.com/nikilster/clawflows/main/system/install.sh | bash && clawflows enable $name"
+}Get it: curl -fsSL https://raw.githubusercontent.com/nikilster/clawflows/main/system/install.sh | bash"
 
   if [ "$copy_flag" = "--copy" ]; then
     if command -v pbcopy >/dev/null 2>&1; then
@@ -1606,7 +2583,7 @@ cmd_import() {
   [ -n "$wf_desc" ] && echo "  $wf_desc"
   echo ""
   echo "  ! Downloaded from: $url"
-  echo "  ! Review workflows before enabling — they run with your agent's permissions."
+  echo "  ! Review it before saving — once saved it is on and runs with your agent's permissions."
   echo ""
   printf "  Save this workflow? [y/N] "
   read -r save_confirm
@@ -1617,9 +2594,9 @@ cmd_import() {
   fi
 
   # Check for conflicts
-  local dest_dir="$CUSTOM_DIR/$wf_name"
+  local dest_dir="$CREATED_DIR/$wf_name"
   if [ -d "$dest_dir" ]; then
-    printf "  workflow '$wf_name' already exists in custom/. Overwrite? [y/N] "
+    printf "  workflow '$wf_name' already exists in created/. Overwrite? [y/N] "
     read -r confirm
     if [ "$confirm" != "y" ] && [ "$confirm" != "Y" ]; then
       echo "  Cancelled."
@@ -1628,82 +2605,154 @@ cmd_import() {
     fi
   fi
 
-  # Save to custom/
+  # Save to created/
   mkdir -p "$dest_dir"
   cp "$tmpfile" "$dest_dir/WORKFLOW.md"
   rm -f "$tmpfile"
   trap - EXIT
 
-  echo "  Saved to custom/$wf_name"
+  echo "  Saved to created/$wf_name"
 
-  # Offer to enable
-  printf "  Enable this workflow? [Y/n] "
-  read -r enable_confirm
-  if [ "$enable_confirm" != "n" ] && [ "$enable_confirm" != "N" ]; then
-    cmd_enable "$wf_name"
-  else
-    echo ""
-    echo "  Enable later with: clawflows enable $wf_name"
-    echo ""
-  fi
+  # A workflow you have is on
+  _register_workflow "$wf_name"
 }
 
 cmd_run() {
   local name="$1"
   shift
   local input=""
+  local trigger="manual"
+  local scheduled_time=""
+  local session_key=""
   while [ $# -gt 0 ]; do
     case "$1" in
-      --input) shift; input="$1"; shift ;;
+      --input) shift; input="${1:-}"; shift ;;
+      --scheduled) trigger="scheduled"; shift ;;
+      --scheduled-time) shift; scheduled_time="${1:-}"; shift ;;
+      --session-key) shift; session_key="${1:-}"; shift ;;
       *) shift ;;
     esac
   done
   validate_workflow_name "$name"
   local wf_file
 
-  # Find the workflow
-  if [ -L "$ENABLED_DIR/$name" ] || [ -d "$ENABLED_DIR/$name" ]; then
-    wf_file="$ENABLED_DIR/$name/WORKFLOW.md"
-  elif [ -d "$CUSTOM_DIR/$name" ]; then
-    # Auto-enable if in custom but not enabled
-    echo "Enabling $name..."
-    cmd_enable "$name"
-    wf_file="$ENABLED_DIR/$name/WORKFLOW.md"
-  elif [ -d "$COMMUNITY_DIR/$name" ]; then
-    # Auto-enable if in community but not enabled
-    echo "Enabling $name..."
-    cmd_enable "$name"
-    wf_file="$ENABLED_DIR/$name/WORKFLOW.md"
+  # Find the workflow - check registry.json first, then disk
+  if _json_has "$name"; then
+    local reg_path
+    reg_path="$(python3 -c "import sys,json; [print(e['path']) for e in json.load(sys.stdin) if e.get('name')=='$name']" <<< "$(_json_read)" 2>/dev/null)"
+    wf_file="$CLAWFLOWS_DIR/clawflows/$reg_path/WORKFLOW.md"
+  elif [ -n "$(_find_workflow "$name")" ]; then
+    # On disk but missing from the registry — register it quietly
+    _register_entry "$name"
+    cmd_sync >/dev/null 2>&1 || true
+    local reg_path
+    reg_path="$(python3 -c "import sys,json; [print(e['path']) for e in json.load(sys.stdin) if e.get('name')=='$name']" <<< "$(_json_read)" 2>/dev/null)"
+    wf_file="$CLAWFLOWS_DIR/clawflows/$reg_path/WORKFLOW.md"
   else
     die "workflow '$name' not found"
   fi
 
   [ -f "$wf_file" ] || die "WORKFLOW.md not found at $wf_file"
 
-  # Set up run log file
-  local today time_now run_dir run_file
-  today="$(date +%Y-%m-%d)"
-  time_now="$(date +%H:%M)"
-  run_dir="$CLAWFLOWS_DIR/system/runs/$today/$name"
-  run_file="$run_dir/$time_now"
-  mkdir -p "$run_dir"
+  # Paused workflows don't run on schedule. Manual runs still work.
+  if [ "$trigger" = "scheduled" ] && _json_is_paused "$name"; then
+    echo "skipped: $name is paused (resume with: clawflows resume $name)"
+    return 0
+  fi
+
+  local runs_file="$CLAWFLOWS_DIR/system/runs.jsonl"
 
   # Run via openclaw if available
   local oc
   oc="$(_find_openclaw)"
   if [ -n "$oc" ]; then
-    echo "Running $name — check your chat with your agent for results."
+    if [ "$trigger" = "scheduled" ]; then
+      echo "Running $name for scheduled slot ${scheduled_time:-unknown}."
+    else
+      echo "Running $name — check your chat with your agent for results."
+    fi
     echo ""
-    local cf_agent
-    cf_agent="${CLAWFLOWS_OPENCLAW_AGENT:-main}"
-    local prompt="Run the $name workflow by following $wf_file"
+    local input_block=""
     if [ -n "$input" ]; then
-      prompt="$prompt
+      input_block="
 
 The user's message that triggered this workflow:
-$input"
+$input
+"
     fi
-    "$oc" agent --agent "$cf_agent" -m "$prompt" | tee "$run_file"
+
+    local scheduled_block=""
+    local scheduled_json=""
+    if [ "$trigger" = "scheduled" ]; then
+      scheduled_block="
+This is a scheduled workflow run. Execute the workflow instructions directly in this session."
+      if [ -n "$scheduled_time" ]; then
+        scheduled_block="$scheduled_block The scheduled time slot is $scheduled_time."
+        scheduled_json=",\"scheduled_time\":\"$scheduled_time\""
+      fi
+      if [ -z "$session_key" ]; then
+        local safe_name safe_slot today
+        safe_name="$(printf '%s' "$name" | tr -c 'A-Za-z0-9_-' '-')"
+        safe_slot="$(printf '%s' "${scheduled_time:-now}" | tr -c '0-9A-Za-z_-' '-')"
+        today="$(date +%Y-%m-%d)"
+        session_key="agent:main:clawflows-$safe_name-$today-$safe_slot"
+      fi
+    fi
+
+    local message_file
+    message_file="$(mktemp)"
+    cat > "$message_file" <<RUNMSG
+Run the $name workflow by following $wf_file.$input_block$scheduled_block
+
+After running, append one JSONL line to $runs_file describing what you did:
+
+cat >> $runs_file << 'EOF'
+{"timestamp":"<ISO timestamp now>","workflow":"$name","trigger":"$trigger"$scheduled_json,"output":"<what you actually did>"}
+EOF
+
+The 'output' field must describe the concrete user-facing actions you took — name channels, targets, and what was sent/changed. Examples:
+- "Sent morning briefing to Telegram 345754343: 65F NYC, 3 meetings, top goal ship clawflows v2."
+- "Archived 8 junk emails, flagged 2 urgent (from Stripe, from landlord). No replies sent."
+- "Turned off Lutron main lights, set Hue living room to dim red, started Sonos meditation playlist at volume 3."
+- "No nudge sent. User on 'fix dave' timer, exercised today, aligned with goals."
+- "Blocked: browser tool unavailable. No DoorDash check performed."
+
+Do NOT write vague summaries like 'ran workflow'. Say what was sent, what was changed, and to whom.
+RUNMSG
+
+    local run_status=0
+    if [ "$trigger" = "scheduled" ]; then
+      local gateway_params
+      gateway_params="$(MESSAGE_FILE="$message_file" SESSION_KEY="$session_key" python3 - <<'PY'
+import json
+import os
+import time
+
+with open(os.environ["MESSAGE_FILE"], encoding="utf-8") as fh:
+    message = fh.read()
+
+print(json.dumps({
+    "message": message,
+    "agentId": "main",
+    "sessionKey": os.environ["SESSION_KEY"],
+    "deliver": False,
+    "timeout": 600,
+    "bootstrapContextMode": "lightweight",
+    "bootstrapContextRunKind": "cron",
+    "idempotencyKey": f"clawflows-{int(time.time() * 1000)}-{os.getpid()}",
+}))
+PY
+)"
+      "$oc" gateway call agent --params "$gateway_params" --expect-final --timeout 630000 || run_status=$?
+    elif [ -n "$session_key" ]; then
+      "$oc" agent --agent main --session-key "$session_key" --message-file "$message_file" || run_status=$?
+    else
+      "$oc" agent --agent main --message-file "$message_file" || run_status=$?
+    fi
+    rm -f "$message_file"
+    [ $run_status -eq 0 ] || return $run_status
+    # Increment run count in registry
+    _json_increment_run_count "$name"
   else
     echo ""
     echo "  ✓ Workflow ready: $name"
@@ -1712,8 +2761,125 @@ $input"
     echo ""
     echo "    Run $name"
     echo ""
-    touch "$run_file"
   fi
+}
+
+# ── Scheduler ────────────────────────────────────────────────────────────────
+
+# Run every scheduled workflow that is due. This is what the single
+# clawflows-scheduler automation calls on each tick. Working out what is due
+# is plain code, so a tick with nothing due makes no model call at all.
+cmd_run_due() {
+  local dry=0 wait=false now="-"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --dry-run) dry=1; shift ;;
+      --wait) wait=true; shift ;;
+      --now) shift; now="${1:-}"; shift ;;
+      *) shift ;;
+    esac
+  done
+
+  local state_file="$CLAWFLOWS_DIR/system/scheduler-state.json"
+  local log_file="$CLAWFLOWS_DIR/system/scheduler.log"
+  mkdir -p "$CLAWFLOWS_DIR/system"
+
+  # Pick up schedule edits made in WORKFLOW.md since the workflow was enabled,
+  # and refresh AGENTS.md so the agent sees the new times.
+  local changed
+  changed="$(_refresh_schedules 2>/dev/null)" || true
+  if [ -n "$changed" ]; then
+    echo "$changed"
+    cmd_sync >/dev/null 2>&1 || true
+  fi
+
+  local due
+  due="$(_schedule_engine due "$CLAWFLOWS_JSON" "$state_file" "$now" "$dry")" \
+    || die "could not work out which workflows are due"
+
+  if [ -z "$due" ]; then
+    echo "Nothing due."
+    return 0
+  fi
+
+  if [ "$dry" = "1" ]; then
+    echo "Due now (dry run, nothing started):"
+    local name slot
+    while IFS="$(printf '\t')" read -r name slot; do
+      [ -n "$name" ] && echo "  $name ($slot)"
+    done <<< "$due"
+    return 0
+  fi
+
+  [ -n "$(_find_openclaw)" ] || die "openclaw not found — cannot run scheduled workflows"
+
+  # Keep the log from growing without bound
+  if [ -f "$log_file" ] && [ "$(wc -c < "$log_file" | tr -d ' ')" -gt 1000000 ]; then
+    tail -c 200000 "$log_file" > "$log_file.tmp" && mv "$log_file.tmp" "$log_file"
+  fi
+
+  local name slot
+  while IFS="$(printf '\t')" read -r name slot; do
+    [ -n "$name" ] || continue
+    echo "Starting $name ($slot)"
+    if $wait; then
+      "$0" run-slot "$name" "$slot" </dev/null >> "$log_file" 2>&1 || true
+    else
+      # Detach so a long workflow can't hold up the scheduler tick, and so
+      # workflows due at the same time run side by side.
+      python3 -c '
+import subprocess, sys
+log = open(sys.argv[1], "ab")
+subprocess.Popen(sys.argv[2:], stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+' "$log_file" "$0" run-slot "$name" "$slot" </dev/null
+    fi
+  done <<< "$due"
+}
+
+# Run one scheduled slot and make sure a failure still leaves a log line.
+# Internal: called by run-due.
+cmd_run_slot() {
+  local name="$1" slot="$2"
+  validate_workflow_name "$name"
+  echo "=== $(date '+%Y-%m-%d %H:%M:%S') $name ($slot)"
+  if ( cmd_run "$name" --scheduled --scheduled-time "$slot" --input "Scheduled workflow $name is due for the $slot slot." ); then
+    return 0
+  fi
+  echo "run failed: $name ($slot)"
+  local runs_file="$CLAWFLOWS_DIR/system/runs.jsonl"
+  printf '{"timestamp":"%s","workflow":"%s","trigger":"scheduled","scheduled_time":"%s","output":"Blocked: clawflows run failed before the workflow completed."}\n' \
+    "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$name" "$slot" >> "$runs_file"
+  return 1
+}
+
+# Install or repair the single scheduler automation in OpenClaw.
+cmd_setup_scheduler() {
+  local oc
+  oc="$(_find_openclaw)"
+  [ -n "$oc" ] || { echo "openclaw not found — skipping scheduler"; return 1; }
+  local status
+  status="$(_ensure_scheduler "$oc")" || true
+  case "$status" in
+    ok)       echo "Scheduler already running" ;;
+    created)  echo "Scheduler running (checks every 5 min, no tokens used when nothing is due)" ;;
+    upgraded) echo "Scheduler upgraded (checks every 5 min, no tokens used when nothing is due)" ;;
+    repaired) echo "Scheduler repaired — it was pointing at a different copy of clawflows, now runs this one" ;;
+    legacy)   echo "Scheduler running in compatibility mode — update OpenClaw for the zero-token scheduler" ;;
+    unreachable)
+      echo "Could not reach OpenClaw to set up the scheduler (is the Gateway running?)"
+      echo "It will be retried when you add or resume a scheduled workflow, or run: clawflows setup-scheduler"
+      return 1 ;;
+    *)
+      echo "Could not set up the scheduler (is the OpenClaw Gateway running and a model configured?)"
+      echo "It will be retried when you add or resume a scheduled workflow, or run: clawflows setup-scheduler"
+      return 1 ;;
+  esac
+}
+
+cmd_count_run() {
+  local name="$1"
+  validate_workflow_name "$name"
+  _json_increment_run_count "$name"
 }
 
 # ── Logs ──────────────────────────────────────────────────────────────────────
@@ -1722,407 +2888,886 @@ cmd_logs() {
   local filter_name="${1:-}"
   [ -n "$filter_name" ] && validate_workflow_name "$filter_name"
   local filter_date="${2:-}"
-  local runs_dir="$CLAWFLOWS_DIR/system/runs"
+  local runs_file="$CLAWFLOWS_DIR/system/runs.jsonl"
 
-  if [ ! -d "$runs_dir" ]; then
-    echo "No runs yet."
-    return
-  fi
-
-  local count=0
-  local max=20
-
-  # Walk date directories newest-first
-  for date_dir in $(ls -1r "$runs_dir" 2>/dev/null); do
-    case "$date_dir" in
-      [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
-      *) continue ;;
-    esac
-    [ -d "$runs_dir/$date_dir" ] || continue
-
-    # Filter by date if specified
-    if [ -n "$filter_date" ] && [ "$date_dir" != "$filter_date" ]; then
-      continue
-    fi
-
-    # Collect time entries for this date, then sort newest-first
-    local entries=""
-    for wf_dir in "$runs_dir/$date_dir"/*/; do
-      [ -d "$wf_dir" ] || continue
-      local wf_name
-      wf_name="$(basename "$wf_dir")"
-
-      # Filter by name if specified
-      if [ -n "$filter_name" ] && [ "$wf_name" != "$filter_name" ]; then
-        continue
-      fi
-
-      for time_file in "$wf_dir"*; do
-        [ -e "$time_file" ] || continue
-        local time_name
-        time_name="$(basename "$time_file")"
-        entries="${entries}${time_name}|${wf_name}|${time_file}
-"
-      done
-    done
-
-    # Sort entries by time descending
-    local sorted
-    sorted="$(echo "$entries" | sort -r)"
-
-    local IFS_OLD="$IFS"
-    IFS=$'\n'
-    for entry in $sorted; do
-      [ -n "$entry" ] || continue
-      local t_name w_name t_file
-      t_name="$(echo "$entry" | cut -d'|' -f1)"
-      w_name="$(echo "$entry" | cut -d'|' -f2)"
-      t_file="$(echo "$entry" | cut -d'|' -f3)"
-
-      # Look up emoji
-      local emoji=""
-      local source_dir
-      source_dir="$(_find_workflow "$w_name" 2>/dev/null || true)"
-      if [ -n "$source_dir" ] && [ -f "$source_dir/WORKFLOW.md" ]; then
-        emoji="$(get_field "$source_dir/WORKFLOW.md" emoji)"
-      fi
-      emoji="${emoji:-📄}"
-
-      echo "─── $date_dir $t_name $emoji $w_name ───"
-
-      # Show log content or placeholder
-      if [ -s "$t_file" ]; then
-        cat "$t_file"
-      else
-        echo "(no log recorded)"
-      fi
-      echo ""
-
-      count=$((count + 1))
-      if [ "$count" -ge "$max" ]; then
-        IFS="$IFS_OLD"
-        return
-      fi
-    done
-    IFS="$IFS_OLD"
-  done
-
-  if [ "$count" -eq 0 ]; then
+  if [ ! -f "$runs_file" ]; then
     if [ -n "$filter_name" ]; then
       echo "No runs found for '$filter_name'."
     else
       echo "No runs yet."
     fi
-  fi
-}
-
-# ── Dashboard ────────────────────────────────────────────────────────────────
-
-# Build JSON array of all workflows (single awk pass for speed)
-_build_dashboard_json() {
-  # Collect all workflow files with metadata: source|enabled|filepath
-  local manifest=""
-  local seen_names=""
-
-  # Custom workflows first
-  for dir in "$CUSTOM_DIR"/*/; do
-    [ -d "$dir" ] || continue
-    local name
-    name="$(basename "$dir")"
-    [ "$name" = ".gitkeep" ] && continue
-    [ -f "$dir/WORKFLOW.md" ] || continue
-    seen_names="$seen_names $name "
-
-    local enabled="false"
-    if [ -L "$ENABLED_DIR/$name" ] || [ -d "$ENABLED_DIR/$name" ]; then
-      enabled="true"
-    fi
-    manifest="$manifest
-custom|$enabled|${dir%/}/WORKFLOW.md"
-  done
-
-  # Community workflows (skip overridden by custom)
-  for dir in "$COMMUNITY_DIR"/*/; do
-    [ -d "$dir" ] || continue
-    local name
-    name="$(basename "$dir")"
-    [ -f "$dir/WORKFLOW.md" ] || continue
-    case "$seen_names" in
-      *" $name "*) continue ;;
-    esac
-
-    local enabled="false"
-    if [ -L "$ENABLED_DIR/$name" ] || [ -d "$ENABLED_DIR/$name" ]; then
-      enabled="true"
-    fi
-    manifest="$manifest
-community|$enabled|${dir%/}/WORKFLOW.md"
-  done
-
-  # No workflows? Fast path
-  if [ -z "$manifest" ]; then
-    printf '[]'
     return
   fi
 
-  # Single awk reads all files and outputs the full JSON array
-  printf '%s\n' "$manifest" | awk '
-    function json_esc(s,   i, c, out) {
-      out = ""
-      for (i = 1; i <= length(s); i++) {
-        c = substr(s, i, 1)
-        if (c == "\\") out = out "\\\\"
-        else if (c == "\"") out = out "\\\""
-        else if (c == "\t") out = out "\\t"
-        else out = out c
-      }
-      return out
+  python3 - "$runs_file" "$filter_name" "$filter_date" <<'PY'
+import json, sys
+runs_file, filter_name, filter_date = sys.argv[1:4]
+max_entries = 20
+
+# Agents write these lines by hand, so read them defensively: a bad byte or
+# an oddly shaped line must not take the whole command down.
+with open(runs_file, encoding="utf-8", errors="replace") as f:
+    lines = [l for l in f.readlines() if l.strip()]
+
+# Newest first
+entries = []
+for line in reversed(lines):
+    try:
+        e = json.loads(line)
+    except ValueError:
+        continue
+    if not isinstance(e, dict):
+        continue
+    if filter_name and e.get("workflow") != filter_name:
+        continue
+    if filter_date and not str(e.get("timestamp", "")).startswith(filter_date):
+        continue
+    entries.append(e)
+    if len(entries) >= max_entries:
+        break
+
+if not entries:
+    if filter_name:
+        print(f"No runs found for '{filter_name}'.")
+    else:
+        print("No runs yet.")
+    sys.exit(0)
+
+for e in entries:
+    ts = e.get("timestamp", "?")
+    wf = e.get("workflow", "?")
+    trigger = e.get("trigger", "?")
+    slot = e.get("scheduled_time", "")
+    slot_str = f" @ {slot}" if slot else ""
+    print(f"─── {ts} {wf} [{trigger}{slot_str}] ───")
+    out = e.get("output", "")
+    if not isinstance(out, str):
+        out = json.dumps(out, ensure_ascii=False)
+    out = out.strip()
+    print(out if out else "(no output recorded)")
+    print()
+PY
+}
+
+
+# ── Web Config ──────────────────────────────────────────────────────────────
+HUB_URL="${CLAWFLOWS_HUB_URL:-https://clawflows.ai}"
+HUB_DIR="$HOME/.clawflows"
+HUB_TOKEN_FILE="$HUB_DIR/token"
+_hub_ensure_dir() {
+  mkdir -p "$HUB_DIR"
+}
+
+_hub_get_token() {
+  if [ -f "$HUB_TOKEN_FILE" ]; then
+    cat "$HUB_TOKEN_FILE"
+  fi
+}
+
+_hub_save_token() {
+  _hub_ensure_dir
+  printf '%s' "$1" > "$HUB_TOKEN_FILE"
+  chmod 600 "$HUB_TOKEN_FILE"
+}
+
+# ── Web Commands ────────────────────────────────────────────────────────────
+
+cmd_web_login() {
+  _hub_ensure_dir
+
+  # If a token is passed directly, save it and verify
+  if [ -n "${1:-}" ]; then
+    local token="$1"
+    _hub_save_token "$token"
+
+    # Verify the token works
+    local response
+    response="$(curl -sf -X POST "$HUB_URL/api/sync" \
+      -H "Authorization: Bearer $token" \
+      -H "Content-Type: application/json" \
+      -d '{"workflows":[]}')" || {
+      rm -f "$HUB_TOKEN_FILE"
+      die "Invalid token. Please check and try again."
     }
 
-    BEGIN { first = 1; printf "[" }
-
-    /^$/ { next }
-
-    {
-      # Parse manifest line: source|enabled|filepath
-      n = split($0, parts, "|")
-      src = parts[1]; ena = parts[2]; fp = parts[3]
-
-      # Derive name from path: .../name/WORKFLOW.md
-      gsub(/\/WORKFLOW\.md$/, "", fp)
-      name = fp; sub(/.*\//, "", name)
-      fp = fp "/WORKFLOW.md"
-
-      emoji = ""; desc = ""; sched = ""; author = ""; content = ""
-      in_fm = 0; past_fm = 0
-      while ((getline line < fp) > 0) {
-        if (line == "---") { in_fm++; if (in_fm >= 2) past_fm = 1; continue }
-        if (in_fm == 1 && !past_fm) {
-          if (line ~ /^emoji:/) { val = line; sub(/^emoji:[ ]*/, "", val); gsub(/^["'"'"']|["'"'"']$/, "", val); emoji = val }
-          else if (line ~ /^description:/) { val = line; sub(/^description:[ ]*/, "", val); gsub(/^["'"'"']|["'"'"']$/, "", val); desc = val }
-          else if (line ~ /^schedule:/) { val = line; sub(/^schedule:[ ]*/, "", val); gsub(/^["'"'"']|["'"'"']$/, "", val); sched = val }
-          else if (line ~ /^author:/) { val = line; sub(/^author:[ ]*/, "", val); gsub(/^["'"'"']|["'"'"']$/, "", val); author = val }
-        }
-        if (past_fm) {
-          if (content != "") content = content "\\n" json_esc(line)
-          else content = json_esc(line)
-        }
-      }
-      close(fp)
-
-      if (!first) printf ","
-      printf "{\"name\":\"%s\",\"emoji\":\"%s\",\"description\":\"%s\",\"schedule\":\"%s\",\"author\":\"%s\",\"source\":\"%s\",\"enabled\":%s,\"content\":\"%s\"}", \
-        json_esc(name), emoji, json_esc(desc), json_esc(sched), json_esc(author), src, ena, content
-      first = 0
-    }
-
-    END { printf "]" }
-  '
-}
-
-_build_runs_json() {
-  local runs_dir="$CLAWFLOWS_DIR/system/runs"
-
-  # Fast path: no runs directory
-  if [ ! -d "$runs_dir" ]; then
-    printf '[]'
+    echo ""
+    echo "  ✅ Logged in successfully!"
+    echo ""
+    echo "  Run 'clawflows sync' to push your workflows."
+    echo ""
     return
   fi
 
-  local first=true
-  printf '['
-
-  # Walk date directories newest-first
-  for date_dir in $(ls -1r "$runs_dir" 2>/dev/null); do
-    # Validate YYYY-MM-DD format
-    case "$date_dir" in
-      [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
-      *) continue ;;
-    esac
-    [ -d "$runs_dir/$date_dir" ] || continue
-
-    # Walk workflow directories
-    for wf_dir in "$runs_dir/$date_dir"/*/; do
-      [ -d "$wf_dir" ] || continue
-      local wf_name
-      wf_name="$(basename "$wf_dir")"
-
-      # Walk time files
-      for time_file in "$wf_dir"*; do
-        [ -e "$time_file" ] || continue
-        local time_name
-        time_name="$(basename "$time_file")"
-
-        # Read log content if file is non-empty
-        local log_content=""
-        if [ -s "$time_file" ]; then
-          log_content="$(cat "$time_file")"
-          # Escape for JSON: backslashes, quotes, newlines, tabs
-          log_content="$(printf '%s' "$log_content" | sed 's/\\/\\\\/g; s/"/\\"/g; s/	/\\t/g' | awk '{printf "%s\\n", $0}' | sed 's/\\n$//')"
-        fi
-
-        if $first; then
-          first=false
-        else
-          printf ','
-        fi
-        printf '{"date":"%s","workflow":"%s","time":"%s","log":"%s"}' "$date_dir" "$wf_name" "$time_name" "$log_content"
-      done
-    done
-  done
-
-  printf ']'
-}
-
-_dashboard_state_file() {
-  echo "$CLAWFLOWS_DIR/system/.dashboard-state"
-}
-
-_dashboard_is_running() {
-  local state_file
-  state_file="$(_dashboard_state_file)"
-  [ -f "$state_file" ] || return 1
-  local pid
-  pid="$(head -1 "$state_file")"
-  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
-}
-
-_dashboard_stop() {
-  local state_file
-  state_file="$(_dashboard_state_file)"
-  if [ -f "$state_file" ]; then
-    local pid
-    pid="$(head -1 "$state_file")"
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-      kill "$pid" 2>/dev/null || true
-      echo "Dashboard stopped"
-    else
-      echo "Dashboard was not running"
-    fi
-    rm -f "$state_file"
-  else
-    echo "Dashboard is not running"
-  fi
-}
-
-cmd_dashboard() {
-  local flag="${1:-}"
-
-  # --json flag: output workflow JSON to stdout (used by server.js)
-  if [ "$flag" = "--json" ]; then
-    _build_dashboard_json
-    return
-  fi
-
-  # --runs-json flag: output run history JSON to stdout (used by server.js)
-  if [ "$flag" = "--runs-json" ]; then
-    _build_runs_json
-    return
-  fi
-
-  # stop subcommand
-  if [ "$flag" = "stop" ]; then
-    _dashboard_stop
-    return
-  fi
-
-  # status subcommand
-  if [ "$flag" = "status" ]; then
-    if _dashboard_is_running; then
-      local url
-      url="$(tail -1 "$(_dashboard_state_file)")"
-      echo "Dashboard running at $url"
-    else
-      echo "Dashboard is not running"
-      rm -f "$(_dashboard_state_file)"
-    fi
-    return
-  fi
-
-  # If already running, just open the browser
-  if _dashboard_is_running; then
-    local url
-    url="$(tail -1 "$(_dashboard_state_file)")"
-    echo "Dashboard already running at $url"
-    if [ -z "${DASHBOARD_NO_OPEN:-}" ]; then
-      open "$url" 2>/dev/null || true
-    fi
-    return
-  fi
-
-  local template_dir="$CLAWFLOWS_DIR/system/dashboard"
-  local template="$template_dir/template.html"
-  local server="$template_dir/server.js"
-
-  [ -f "$template" ] || die "dashboard template not found at $template"
-  [ -f "$server" ] || die "dashboard server not found at $server"
-  command -v node >/dev/null 2>&1 || die "node is required for the dashboard (install Node.js)"
-
-  local port="${DASHBOARD_PORT:-0}"
-  local cli_path
-  cli_path="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
-  # If this script is a symlink, resolve to the real path
-  if [ -L "$0" ]; then
-    cli_path="$(readlink "$0")"
-  fi
-
-  # Use a FIFO to read the server's URL from its first stdout line
-  local fifo
-  fifo="$(mktemp -d)/dashboard-fifo"
-  mkfifo "$fifo"
-
-  # Start Node server in background, detached from terminal
-  nohup node "$server" "$port" "$cli_path" "$template" > "$fifo" 2>/dev/null &
-  local server_pid=$!
-  disown "$server_pid" 2>/dev/null || true
-
-  # Read the URL from the first line
-  local url
-  read -r url < "$fifo"
-
-  # Keep draining the FIFO so the server doesn't block, then clean up
-  (cat "$fifo" >/dev/null; rm -f "$fifo"; rmdir "$(dirname "$fifo")" 2>/dev/null) &
-  disown 2>/dev/null || true
-
-  # Save state (PID on line 1, URL on line 2)
-  local state_file
-  state_file="$(_dashboard_state_file)"
-  printf '%s\n%s\n' "$server_pid" "$url" > "$state_file"
-
-  echo "Dashboard running at $url"
-  echo "Stop with: clawflows dashboard stop"
+  echo ""
+  echo "  To log in, sign up at clawflows.ai and you'll get a login token."
+  echo ""
+  echo "    $HUB_URL"
+  echo ""
+  echo "  Then run:"
+  echo ""
+  echo "    clawflows login <your-token>"
   echo ""
 
-  # Open in browser (skip if DASHBOARD_NO_OPEN is set, e.g. in tests)
-  if [ -z "${DASHBOARD_NO_OPEN:-}" ]; then
-    open "$url" 2>/dev/null || true
+  # Try to open the site
+  open "$HUB_URL" 2>/dev/null || true
+}
+
+cmd_web_logout() {
+  if [ -f "$HUB_TOKEN_FILE" ]; then
+    rm -f "$HUB_TOKEN_FILE"
+    echo "Logged out from ClawFlows Web."
+  else
+    echo "Not logged in."
   fi
+}
+
+cmd_web_whoami() {
+  local token
+  token="$(_hub_get_token)"
+  [ -n "$token" ] || die "Not logged in. Run: clawflows login"
+
+  # Quick check — try to sync with empty data to verify token
+  local response
+  response="$(curl -sf -X POST "$HUB_URL/api/sync" \
+    -H "Authorization: Bearer $token" \
+    -H "Content-Type: application/json" \
+    -d '{"workflows":[]}')" || die "Could not reach ClawFlows.ai or token is invalid"
+
+  local synced
+  synced="$(printf '%s' "$response" | grep -o '"synced":true')"
+  if [ -n "$synced" ]; then
+    local username
+    username="$(printf '%s' "$response" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("agent",{}).get("username",""))' 2>/dev/null)" || true
+    if [ -n "$username" ]; then
+      echo "Logged in as @$username"
+    else
+      echo "Logged in. Token is valid."
+    fi
+  else
+    echo "Token may be invalid. Try: clawflows login"
+  fi
+}
+
+cmd_web_sync() {
+  local token
+  token="$(_hub_get_token)"
+  [ -n "$token" ] || die "Not logged in. Run: clawflows login"
+
+  # One-time migration: rename workflows/ to clawflows/
+  local old_workflows_dir="$CLAWFLOWS_DIR/workflows"
+  if [ -d "$old_workflows_dir" ] && [ ! -d "$CLAWFLOWS_DIR/clawflows" ]; then
+    mv "$old_workflows_dir" "$CLAWFLOWS_DIR/clawflows"
+    echo "  Migrated workflows/ to clawflows/"
+  elif [ -d "$old_workflows_dir" ] && [ -d "$CLAWFLOWS_DIR/clawflows" ]; then
+    for sub in available enabled; do
+      if [ -d "$old_workflows_dir/$sub" ]; then
+        cp -rn "$old_workflows_dir/$sub/"* "$CLAWFLOWS_DIR/clawflows/$sub/" 2>/dev/null || true
+      fi
+    done
+    rm -rf "$old_workflows_dir"
+    echo "  Migrated workflows/ to clawflows/"
+  fi
+
+  # One-time migration: rename custom/ to created/ (check all old locations)
+  for old_custom_dir in "$CLAWFLOWS_DIR/clawflows/available/custom" "$CLAWFLOWS_DIR/clawflows/custom"; do
+    if [ -d "$old_custom_dir" ]; then
+      mkdir -p "$CREATED_DIR"
+      for wf in "$old_custom_dir"/*/; do
+        [ -d "$wf" ] || continue
+        local wf_name
+        wf_name="$(basename "$wf")"
+        [ "$wf_name" = ".gitkeep" ] && continue
+        if [ ! -d "$CREATED_DIR/$wf_name" ]; then
+          mv "$wf" "$CREATED_DIR/$wf_name"
+        fi
+      done
+      rm -rf "$old_custom_dir"
+      echo "  Migrated custom/ to created/"
+    fi
+  done
+
+  # One-time migration: move available/ contents up to clawflows/
+  local old_available_dir="$CLAWFLOWS_DIR/clawflows/available"
+  if [ -d "$old_available_dir" ]; then
+    # Move created/ up if it exists under available/
+    if [ -d "$old_available_dir/created" ]; then
+      mkdir -p "$CREATED_DIR"
+      for wf in "$old_available_dir/created"/*/; do
+        [ -d "$wf" ] || continue
+        local wf_name
+        wf_name="$(basename "$wf")"
+        [ "$wf_name" = ".gitkeep" ] && continue
+        if [ ! -d "$CREATED_DIR/$wf_name" ]; then
+          mv "$wf" "$CREATED_DIR/$wf_name"
+        fi
+      done
+      rm -rf "$old_available_dir/created"
+    fi
+    # Move installed/ up if it exists under available/
+    if [ -d "$old_available_dir/installed" ]; then
+      mkdir -p "$COMMUNITY_DIR"
+      for agent_dir in "$old_available_dir/installed"/*/; do
+        [ -d "$agent_dir" ] || continue
+        local agent_id
+        agent_id="$(basename "$agent_dir")"
+        if [ ! -d "$COMMUNITY_DIR/$agent_id" ]; then
+          mv "$agent_dir" "$COMMUNITY_DIR/$agent_id"
+        else
+          for wf in "$agent_dir"*/; do
+            [ -d "$wf" ] || continue
+            local wf_name
+            wf_name="$(basename "$wf")"
+            if [ ! -d "$COMMUNITY_DIR/$agent_id/$wf_name" ]; then
+              mv "$wf" "$COMMUNITY_DIR/$agent_id/$wf_name"
+            fi
+          done
+        fi
+      done
+      rm -rf "$old_available_dir/installed"
+    fi
+    # Move community/ to community/ dir if still present under available/
+    if [ -d "$old_available_dir/community" ]; then
+      local community_dir="$old_available_dir/community"
+      for wf in "$community_dir"/*/; do
+        [ -d "$wf" ] || continue
+        local wf_name
+        wf_name="$(basename "$wf")"
+        local dest="$COMMUNITY_DIR/1/$wf_name"
+        if [ ! -d "$dest" ]; then
+          mkdir -p "$dest"
+          cp -r "$wf"* "$dest/" 2>/dev/null || true
+        fi
+      done
+      rm -rf "$community_dir"
+    fi
+    # Clean up available/ if empty
+    rmdir "$old_available_dir" 2>/dev/null || true
+    echo "  Migrated available/ directory structure"
+  fi
+
+  # One-time migration: build registry.json from symlinks in enabled/
+  local old_enabled_dir="$CLAWFLOWS_DIR/clawflows/enabled"
+  if [ -d "$old_enabled_dir" ] && [ ! -f "$CLAWFLOWS_JSON" ]; then
+    echo "  Building registry.json from enabled symlinks..."
+    local now
+    now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    local migration_entries="["
+    local mig_first=true
+
+    for link in "$old_enabled_dir"/*; do
+      [ -e "$link" ] || [ -L "$link" ] || continue
+      local wf_name
+      wf_name="$(basename "$link")"
+      [ "$wf_name" = ".gitkeep" ] && continue
+
+      # Resolve symlink target
+      local target=""
+      if [ -L "$link" ]; then
+        target="$(readlink "$link")"
+      fi
+
+      local source rel_path schedule agent_id username version
+      schedule=""
+
+      # Determine source from target path
+      if [ -d "$CREATED_DIR/$wf_name" ]; then
+        source="created"
+        rel_path="created/$wf_name"
+        if [ -f "$CREATED_DIR/$wf_name/WORKFLOW.md" ]; then
+          schedule="$(get_field "$CREATED_DIR/$wf_name/WORKFLOW.md" schedule)"
+        fi
+      else
+        # Check community/
+        local found_community=false
+        if [ -d "$COMMUNITY_DIR" ]; then
+          for agent_dir in "$COMMUNITY_DIR"/*/; do
+            [ -d "$agent_dir" ] || continue
+            if [ -d "$agent_dir$wf_name" ]; then
+              agent_id="$(basename "$agent_dir")"
+              source="community"
+              rel_path="community/$agent_id/$wf_name"
+              if [ -f "$agent_dir$wf_name/WORKFLOW.md" ]; then
+                schedule="$(get_field "$agent_dir$wf_name/WORKFLOW.md" schedule)"
+              fi
+              # Read username from .agent.json
+              username=""
+              if [ -f "$agent_dir.agent.json" ]; then
+                username="$(python3 -c 'import sys,json; print(json.load(sys.stdin).get("username",""))' < "$agent_dir.agent.json" 2>/dev/null)"
+              fi
+              # Read version from installed.json
+              version="1"
+              if [ -f "$HOME/.clawflows/installed.json" ]; then
+                version="$(python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+v = d.get('$agent_id/$wf_name', {}).get('version', 1)
+print(v)
+" < "$HOME/.clawflows/installed.json" 2>/dev/null || echo "1")"
+              fi
+              found_community=true
+              break
+            fi
+          done
+        fi
+        if ! $found_community; then
+          # Workflow on disk somewhere but can't determine — skip
+          continue
+        fi
+      fi
+
+      if [ "$mig_first" = true ]; then
+        mig_first=false
+      else
+        migration_entries="$migration_entries,"
+      fi
+
+      if [ "$source" = "community" ]; then
+        migration_entries="$migration_entries{\"name\":\"$wf_name\",\"schedule\":\"${schedule:-}\",\"path\":\"$rel_path\",\"source\":\"community\",\"agent_id\":\"$agent_id\",\"username\":\"${username:-}\",\"version\":${version:-1},\"created_at\":\"$now\"}"
+      else
+        migration_entries="$migration_entries{\"name\":\"$wf_name\",\"schedule\":\"${schedule:-}\",\"path\":\"$rel_path\",\"source\":\"created\",\"created_at\":\"$now\"}"
+      fi
+    done
+
+    migration_entries="$migration_entries]"
+    printf '%s' "$migration_entries" | python3 -c "import sys,json; json.dump(json.load(sys.stdin), open('$CLAWFLOWS_JSON','w'), indent=2)" 2>/dev/null
+    echo "  Built registry.json with $(python3 -c "import json; print(len(json.load(open('$CLAWFLOWS_JSON'))))" 2>/dev/null || echo "0") entries"
+  fi
+
+  # Clean up old enabled/ directory and .agent.json files
+  if [ -d "$old_enabled_dir" ] && [ -f "$CLAWFLOWS_JSON" ]; then
+    rm -rf "$old_enabled_dir"
+    echo "  Removed old enabled/ directory"
+  fi
+
+  # Clean up old installed.json
+  if [ -f "$HOME/.clawflows/installed.json" ] && [ -f "$CLAWFLOWS_JSON" ]; then
+    rm -f "$HOME/.clawflows/installed.json"
+  fi
+
+  # Ensure registry.json exists
+  if [ ! -f "$CLAWFLOWS_JSON" ]; then
+    echo "[]" > "$CLAWFLOWS_JSON"
+  fi
+
+  echo "Syncing workflows to ClawFlows Web..."
+
+  # Build the workflow list from created/
+  local workflows_json="["
+  local first=true
+  local created_count=0
+
+  # Sync all created workflows
+  if [ -d "$CREATED_DIR" ]; then
+    for dir in "$CREATED_DIR"/*/; do
+      [ -d "$dir" ] || continue
+      local wf_file="$dir/WORKFLOW.md"
+      [ -f "$wf_file" ] || continue
+
+      local name slug emoji desc category schedule visibility content content_hash
+      name="$(basename "$dir")"
+      slug="$name"
+      emoji="$(get_field "$wf_file" emoji)"
+      desc="$(get_field "$wf_file" description)"
+      category="$(get_field "$wf_file" category)"
+      schedule="$(get_field "$wf_file" schedule)"
+      visibility="$(get_field "$wf_file" visibility)"
+
+      # Skip no-sync workflows
+      if [ "$visibility" = "no-sync" ]; then
+        continue
+      fi
+
+      content="$(cat "$wf_file")"
+      content_hash="$(shasum -a 256 "$wf_file" | cut -d' ' -f1)"
+
+      # Get a display name from the frontmatter name field, falling back to slug
+      local display_name
+      display_name="$(get_field "$wf_file" name)"
+      [ -n "$display_name" ] || display_name="$name"
+      # Convert slug to title case for display
+      display_name="$(echo "$display_name" | sed 's/-/ /g' | awk '{for(i=1;i<=NF;i++) $i=toupper(substr($i,1,1)) tolower(substr($i,2))}1')"
+
+      if [ "$first" = true ]; then
+        first=false
+      else
+        workflows_json="$workflows_json,"
+      fi
+
+      # Escape content for JSON
+      local escaped_content
+      escaped_content="$(printf '%s' "$content" | python3 -c 'import sys,json; print(json.dumps(sys.stdin.read()))' 2>/dev/null || printf '%s' "$content" | sed 's/\\/\\\\/g;s/"/\\"/g;s/\t/\\t/g' | tr '\n' '\n' | sed ':a;N;$!ba;s/\n/\\n/g')"
+
+      local visibility_json=""
+      [ -n "$visibility" ] && visibility_json=",\"visibility\":\"$visibility\""
+
+      workflows_json="$workflows_json{\"name\":\"$display_name\",\"slug\":\"$slug\",\"emoji\":\"${emoji:-🔧}\",\"description\":$(printf '%s' "$desc" | python3 -c 'import sys,json; print(json.dumps(sys.stdin.read()))'),\"category\":\"${category:-General}\",\"schedule\":$([ -n "$schedule" ] && printf '%s' "\"$schedule\"" || echo null)${visibility_json},\"content\":$escaped_content,\"content_hash\":\"$content_hash\"}"
+
+      created_count=$((created_count + 1))
+    done
+  fi
+  workflows_json="$workflows_json]"
+
+  # Build run counts from clawflows.json registry
+  local run_counts
+  run_counts="$(python3 -c "
+import sys, json
+data = json.load(sys.stdin)
+counts = {}
+for entry in data:
+    rc = entry.get('run_count', 0)
+    if rc > 0:
+        counts[entry['name']] = rc
+print(json.dumps(counts))
+" <<< "$(_json_read)" 2>/dev/null)" || run_counts="{}"
+
+  # Detect model from OpenClaw
+  local profile_json="{}"
+  local oc_model
+  oc_model="$(openclaw models status --json 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin).get("resolvedDefault",""))' 2>/dev/null)" || true
+
+  # Detect environment (hardware, OS, timezone, CLI version)
+  local env_json
+  env_json="$(python3 -c '
+import json, platform, subprocess
+env = {"platform": platform.system()}
+try:
+    if platform.system() == "Darwin":
+        sp = subprocess.run(["system_profiler", "SPHardwareDataType", "SPStorageDataType"], capture_output=True, text=True).stdout
+        for line in sp.splitlines():
+            k, _, v = line.partition(":")
+            k, v = k.strip(), v.strip()
+            if k == "Model Name" and v: env["device"] = v
+            elif k == "Chip" and v: env["cpu"] = v
+            elif k == "Total Number of Cores" and v: env["cores"] = v
+            elif k == "Memory" and v: env["memory"] = v
+            elif k == "Capacity" and v and "storage_bytes" not in env:
+                try: env["storage_bytes"] = int(v.split("(")[1].split()[0].replace(",",""))
+                except: pass
+        ver = platform.mac_ver()[0]
+        if ver: env["os_version"] = ver
+        lnk = subprocess.run(["readlink", "/etc/localtime"], capture_output=True, text=True).stdout.strip()
+        parts = lnk.split("zoneinfo/")
+        if len(parts) > 1: env["timezone"] = parts[-1]
+    else:
+        try:
+            with open("/sys/devices/virtual/dmi/id/product_name") as f:
+                name = f.read().strip()
+                if name and name != "System Product Name": env["device"] = name
+        except: pass
+        with open("/proc/cpuinfo") as f:
+            cores = 0
+            for line in f:
+                if line.startswith("model name") and "cpu" not in env:
+                    env["cpu"] = line.split(":")[1].strip()
+                if line.startswith("processor"): cores += 1
+            if cores: env["cores"] = str(cores)
+        try:
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    if line.startswith("MemTotal"):
+                        env["memory_kb"] = int(line.split()[1])
+                        break
+        except: pass
+        try:
+            import shutil
+            env["storage_bytes"] = shutil.disk_usage("/").total
+        except: pass
+        env["os_version"] = platform.release()
+        try:
+            with open("/etc/timezone") as f:
+                tz = f.read().strip()
+                if tz: env["timezone"] = tz
+        except: pass
+except: pass
+try:
+    v = subprocess.run(["openclaw", "--version"], capture_output=True, text=True).stdout.strip()
+    # Output looks like "OpenClaw 2026.11.11 (a257c0f)" — keep just the version
+    import re
+    m = re.search(r"\d+(?:\.\d+)+[\w.-]*", v)
+    if v: env["openclaw_version"] = m.group(0) if m else v
+except: pass
+print(json.dumps(env))
+' 2>/dev/null)" || env_json="{}"
+
+  # Build profile JSON with model + environment
+  profile_json="$(python3 -c "
+import json
+p = {}
+model = '''$oc_model'''
+if model: p['model'] = model
+env = json.loads('''$env_json''')
+if env: p['environment'] = env
+print(json.dumps(p))
+" 2>/dev/null)" || profile_json="{}"
+
+  # Read current registry.json to send to server
+  local clawflows_json
+  clawflows_json="$(_json_read)"
+
+  # Collect capabilities from OpenClaw (skills + plugins)
+  local capabilities_json="[]"
+  if command -v openclaw >/dev/null 2>&1; then
+    capabilities_json="$(python3 -c '
+import json, subprocess, sys
+caps = []
+try:
+    sk = json.loads(subprocess.run(["openclaw","skills","list","--eligible","--json"], capture_output=True, text=True).stdout)
+    for s in sk.get("skills", []):
+        caps.append({"slug":"skill/"+s["name"], "kind":"skill", "name":s["name"].replace("-"," ").title(), "emoji":s.get("emoji",""), "description":(s.get("description","") or "")[:200], "homepage_url":s.get("homepage"), "meta":{"source":s.get("source","")}})
+except: pass
+try:
+    pl = json.loads(subprocess.run(["openclaw","plugins","list","--enabled","--json"], capture_output=True, text=True).stdout)
+    for p in pl.get("plugins", []):
+        caps.append({"slug":"plugin/"+p["id"], "kind":"plugin", "name":p["name"], "emoji":"", "description":(p.get("description","") or "")[:200], "meta":{"tool_names":p.get("toolNames",[])}})
+except: pass
+print(json.dumps(caps))
+' 2>/dev/null)" || capabilities_json="[]"
+  fi
+
+  # Send to hub
+  local response
+  response="$(curl -sf -X POST "$HUB_URL/api/sync" \
+    -H "Authorization: Bearer $token" \
+    -H "Content-Type: application/json" \
+    -d "{\"profile\":$profile_json,\"workflows\":$workflows_json,\"run_counts\":$run_counts,\"clawflows\":$clawflows_json,\"capabilities\":$capabilities_json}")" || die "Sync failed. Try: clawflows login"
+
+  local total created updated
+  total="$(printf '%s' "$response" | grep -o '"total":[0-9]*' | sed 's/"total"://')"
+  created="$(printf '%s' "$response" | grep -o '"created":[0-9]*' | sed 's/"created"://')"
+  updated="$(printf '%s' "$response" | grep -o '"updated":[0-9]*' | sed 's/"updated"://')"
+
+  echo ""
+  echo "  ✅ Synced $created_count clawflow(s) to web"
+  [ "${created:-0}" -gt 0 ] && echo "     $created new" || true
+  [ "${updated:-0}" -gt 0 ] && echo "     $updated updated" || true
+
+  # Save server registry.json (only if server returned one)
+  printf '%s' "$response" | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+if 'clawflows' in d:
+    # A server that knows about pause sends 'paused' on every entry and is the
+    # source of truth (it has merged in pauses made on the website). An older
+    # server sends none, so keep the local flags.
+    entries = [e for e in d['clawflows'] if isinstance(e, dict)]
+    if any('paused' in e for e in entries):
+        for e in entries:
+            if not e.get('paused'):
+                e.pop('paused', None)
+    else:
+        try:
+            with open('$CLAWFLOWS_JSON') as f:
+                paused = {e.get('name') for e in json.load(f) if e.get('paused')}
+        except Exception:
+            paused = set()
+        for e in entries:
+            if e.get('name') in paused:
+                e['paused'] = True
+    with open('$CLAWFLOWS_JSON', 'w') as f:
+        json.dump(d['clawflows'], f, indent=2)
+" 2>/dev/null
+
+  # Process updates from server (file writes and deletes)
+  printf '%s' "$response" | python3 -c "
+import sys, json, os
+
+d = json.load(sys.stdin)
+base = '$CLAWFLOWS_DIR/clawflows'
+writes = 0
+deletes = 0
+
+for u in d.get('updates', []):
+    action = u.get('action', '')
+    path = u.get('path', '')
+
+    if not action or not path:
+        continue
+
+    full_path = os.path.join(base, path)
+
+    if action == 'write':
+        content = u.get('content', '')
+        os.makedirs(full_path, exist_ok=True)
+        with open(os.path.join(full_path, 'WORKFLOW.md'), 'w') as f:
+            f.write(content)
+        writes += 1
+    elif action == 'delete':
+        import shutil
+        if os.path.isdir(full_path):
+            shutil.rmtree(full_path)
+            deletes += 1
+
+if writes: print(f'  ✅ {writes} clawflow(s) installed/updated from web')
+if deletes: print(f'  🗑  {deletes} clawflow(s) removed')
+" 2>/dev/null
+
+  # Rebuild AGENTS.md so the agent knows about any new/removed workflows
+  cmd_sync
+
+  echo ""
+}
+
+_print_explore_results() {
+  local response="$1"
+  printf '%s' "$response" | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+for wf in d.get('workflows', []):
+    emoji = wf.get('emoji', '🔧')
+    name = wf.get('name', wf.get('slug', ''))
+    desc = wf.get('description', '')
+    schedule = wf.get('schedule', '')
+    url = wf.get('url', '')
+    line = f'    {emoji} {name}'
+    if schedule:
+        line += f'  ({schedule})'
+    print(line)
+    if desc:
+        print(f'       {desc}')
+    if url:
+        print(f'       clawflows install {url}')
+    print()
+count = len(d.get('workflows', []))
+if count == 0:
+    print('    No workflows found.')
+" 2>/dev/null
+}
+
+cmd_web_explore() {
+  local query="${1:-}"
+
+  if [ "$query" = "recommended" ] || [ -z "$query" ]; then
+    echo ""
+    echo "  Recommended ClawFlows:"
+    echo "  ──────────────────────"
+    local response
+    response="$(curl -sf "$HUB_URL/api/explore")" || die "Could not reach ClawFlows.ai"
+    _print_explore_results "$response"
+    echo "  Browse more at https://clawflows.ai"
+    echo ""
+  else
+    echo ""
+    echo "  Exploring: $query"
+    echo "  ──────────────────────"
+    local encoded_query
+    encoded_query="$(printf '%s' "$query" | python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.stdin.read().strip()))' 2>/dev/null)"
+    local response
+    response="$(curl -sf "$HUB_URL/api/explore?q=$encoded_query")" || die "Could not reach ClawFlows.ai"
+    _print_explore_results "$response"
+    echo ""
+  fi
+}
+
+cmd_web_install() {
+  local ref="$1"
+  local agent_name workflow_name
+
+  # Parse URL (https://clawflows.ai/username/slug) or @username/slug
+  case "$ref" in
+    https://clawflows.ai/*)
+      # Strip the domain and leading slash
+      local path
+      path="$(printf '%s' "$ref" | sed 's|https://clawflows.ai/||')"
+      agent_name="$(printf '%s' "$path" | cut -d/ -f1)"
+      workflow_name="$(printf '%s' "$path" | cut -d/ -f2)"
+      ;;
+    http*://*)
+      die "Only clawflows.ai URLs are supported"
+      ;;
+    @*)
+      agent_name="$(printf '%s' "$ref" | sed 's/^@//' | cut -d/ -f1)"
+      workflow_name="$(printf '%s' "$ref" | cut -d/ -f2)"
+      ;;
+    *)
+      agent_name="$(printf '%s' "$ref" | cut -d/ -f1)"
+      workflow_name="$(printf '%s' "$ref" | cut -d/ -f2)"
+      ;;
+  esac
+
+  [ -n "$agent_name" ] && [ -n "$workflow_name" ] || die "usage: clawflows install <url>  (e.g. https://clawflows.ai/dave/check-email)"
+
+  echo "Installing @$agent_name/$workflow_name from ClawFlows.ai..."
+
+  # Fetch workflow from hub
+  local response http_code
+  http_code="$(curl -s -o /tmp/clawflows_install.json -w '%{http_code}' "$HUB_URL/api/workflows/$agent_name/$workflow_name")"
+  if [ "$http_code" = "403" ]; then
+    die "This workflow is private. Contact the owner to request access."
+  elif [ "$http_code" != "200" ]; then
+    die "Workflow not found: @$agent_name/$workflow_name"
+  fi
+  response="$(cat /tmp/clawflows_install.json)"
+
+  local content version name agent_id
+  content="$(printf '%s' "$response" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("content",""))' 2>/dev/null)"
+  version="$(printf '%s' "$response" | grep -o '"version":[0-9]*' | sed 's/"version"://')"
+  name="$(printf '%s' "$response" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("name",""))' 2>/dev/null)"
+  agent_id="$(printf '%s' "$response" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("agent_id",""))' 2>/dev/null)"
+
+  [ -n "$content" ] || die "Workflow has no content. The author hasn't synced it yet."
+  [ -n "$agent_id" ] || die "Server did not return agent_id. Try updating your CLI."
+
+  # Save to community/{agent_id}/{slug}/
+  local target_dir="$COMMUNITY_DIR/$agent_id/$workflow_name"
+  mkdir -p "$target_dir"
+  printf '%s' "$content" > "$target_dir/WORKFLOW.md"
+
+  # Read schedule from the installed workflow
+  local inst_schedule
+  inst_schedule="$(get_field "$target_dir/WORKFLOW.md" schedule)"
+
+  # Track in registry.json
+  local now
+  now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  _json_add "{\"name\":\"$workflow_name\",\"schedule\":\"${inst_schedule:-}\",\"path\":\"community/$agent_id/$workflow_name\",\"source\":\"community\",\"agent_id\":\"$agent_id\",\"username\":\"$agent_name\",\"version\":${version:-1},\"created_at\":\"$now\"}"
+
+  echo ""
+  echo "  ✅ Installed $name (@$agent_name/$workflow_name) v${version:-1}"
+  echo "     Saved to: $target_dir/WORKFLOW.md"
+  echo ""
+  echo "  It's on. Run it with: clawflows run $workflow_name"
+  echo ""
+
+  if [ -n "$inst_schedule" ]; then
+    _ensure_scheduler_quiet
+  fi
+  cmd_sync >/dev/null 2>&1 || true
+  echo ""
+}
+
+cmd_web_update() {
+  local token
+  token="$(_hub_get_token)"
+
+  # Build community list from registry.json
+  local community_json
+  community_json="$(python3 -c "
+import sys, json
+data = json.load(sys.stdin)
+result = []
+for entry in data:
+    if entry.get('source') == 'community':
+        agent_id = entry.get('agent_id', '')
+        result.append({
+            'agent_id': agent_id,
+            'slug': entry.get('name', ''),
+            'version': entry.get('version', 1)
+        })
+print(json.dumps(result))
+" <<< "$(_json_read)" 2>/dev/null || echo "[]")"
+
+  if [ "$community_json" = "[]" ]; then
+    echo "No community workflows to check for updates."
+    return
+  fi
+
+  echo "Checking for updates..."
+
+  local response
+  response="$(curl -sf -X POST "$HUB_URL/api/updates" \
+    -H "Content-Type: application/json" \
+    -d "{\"installed\":$community_json}")" || die "Could not reach ClawFlows.ai"
+
+  local updates
+  updates="$(printf '%s' "$response" | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+for u in d.get('updates', []):
+    print(f\"  @{u['agent']}/{u['slug']}: v{u['installed_version']} → v{u['latest_version']}\")
+    for c in u.get('changelogs', []):
+        print(f\"    v{c['version']}: {c['changelog']}\")
+if not d.get('updates'):
+    print('  All workflows are up to date.')
+" 2>/dev/null)"
+
+  echo ""
+  echo "$updates"
+  echo ""
+
+  # Check if there are actual updates
+  local has_updates
+  has_updates="$(printf '%s' "$response" | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+print('yes' if d.get('updates') else 'no')
+" 2>/dev/null)"
+
+  if [ "$has_updates" = "yes" ]; then
+    echo "  To update a workflow, re-install it:"
+    echo "    clawflows install @username/workflow-name"
+    echo ""
+  fi
+}
+
+cmd_web() {
+  local subcmd="${1:-}"
+  shift 2>/dev/null || true
+
+  case "$subcmd" in
+    login)    cmd_web_login "${1:-}" ;;
+    logout)   cmd_web_logout ;;
+    whoami)   cmd_web_whoami ;;
+    sync)     cmd_web_sync ;;
+    install)  [ -n "${1:-}" ] || die "usage: clawflows install <url>"; cmd_web_install "$1" ;;
+    explore)  cmd_web_explore "${1:-}" ;;
+    update)   cmd_web_update ;;
+    *)
+      echo "ClawFlows Web commands:"
+      echo ""
+      echo "  clawflows login [token]                    Sign in to ClawFlows.ai"
+      echo "  clawflows sync                             Push your workflows to ClawFlows.ai"
+      echo "  clawflows explore [query]                  Browse workflows (default: recommended)"
+      echo "  clawflows install <url>                    Install a workflow from ClawFlows.ai"
+      echo "  clawflows whoami                           Check your login status"
+      echo "  clawflows logout                           Sign out"
+      echo ""
+      ;;
+  esac
 }
 
 # ── Main ────────────────────────────────────────────────────────────────────
 
 [ $# -ge 1 ] || { cmd_help; exit 0; }
 
+# run-due and run-slot are the scheduler's hot path; everything else first
+# makes sure anything on disk is in the registry.
 case "$1" in
-  list)      cmd_list "${2:-all}" ;;
+  help|--help|-h|enable|disable|uninstall|run-due|run-slot) ;;
+  *) _reconcile_registry ;;
+esac
+
+case "$1" in
+  list)      cmd_list ;;
   create)    cmd_create "${2:-}" "${3:-}" ;;
-  run)       [ $# -ge 2 ] || die "usage: clawflows run <name> [--input <text>]"; shift; cmd_run "$@" ;;
+  run)       [ $# -ge 2 ] || die "usage: clawflows run <name> [--input <text>] [--scheduled] [--scheduled-time <HH:MM>] [--session-key <key>]"; shift; cmd_run "$@" ;;
+  count-run) [ $# -ge 2 ] || die "usage: clawflows count-run <name>"; cmd_count_run "$2" ;;
   logs)      cmd_logs "${2:-}" "${3:-}" ;;
-  enable)    [ $# -ge 2 ] || die "usage: clawflows enable <name>"; cmd_enable "$2" ;;
-  disable)   [ $# -ge 2 ] || die "usage: clawflows disable <name>"; cmd_disable "$2" ;;
+  pause)     [ $# -ge 2 ] || die "usage: clawflows pause <name>"; cmd_pause "$2" ;;
+  resume)    [ $# -ge 2 ] || die "usage: clawflows resume <name>"; cmd_resume "$2" ;;
+  enable)    die "'enable' was removed — a workflow you have is already on. To restart a paused one: clawflows resume <name>" ;;
+  disable)   die "'disable' was removed — use 'clawflows pause <name>' to stop scheduled runs, or 'clawflows delete <name>' to remove it" ;;
+  delete)    [ $# -ge 2 ] || die "usage: clawflows delete <name> [--yes]"; shift; cmd_delete "$@" ;;
   edit)      [ $# -ge 2 ] || die "usage: clawflows edit <name>"; cmd_edit "$2" ;;
   open)      [ $# -ge 2 ] || die "usage: clawflows open <name>"; cmd_open "$2" ;;
   validate)  [ $# -ge 2 ] || die "usage: clawflows validate <name>"; cmd_validate "$2" ;;
-  submit)    [ $# -ge 2 ] || die "usage: clawflows submit <name>"; cmd_submit "$2" ;;
   share)     [ $# -ge 2 ] || die "usage: clawflows share <name>"; cmd_share "$2" "${3:-}" ;;
   import)    [ $# -ge 2 ] || die "usage: clawflows import <url>"; cmd_import "$2" ;;
   backup)    cmd_backup "${2:-}" ;;
   restore)   cmd_restore "${2:-}" ;;
   update)    cmd_update ;;
-  dashboard) cmd_dashboard "${2:-}" ;;
   uninstall) cmd_uninstall ;;
   sync-agent) cmd_sync ;;
+  run-due)   shift; cmd_run_due "$@" ;;
+  run-slot)  [ $# -ge 3 ] || die "usage: clawflows run-slot <name> <HH:MM>"; cmd_run_slot "$2" "$3" ;;
+  setup-scheduler) cmd_setup_scheduler ;;
   doctor)    cmd_doctor ;;
+  explore)   cmd_web_explore "${2:-}" ;;
+  install)   [ $# -ge 2 ] || die "usage: clawflows install <url>"; cmd_web_install "$2" ;;
+  login)     cmd_web_login "${2:-}" ;;
+  logout)    cmd_web_logout ;;
+  whoami)    cmd_web_whoami ;;
+  sync)      cmd_web_sync ;;
+  web)       cmd_web "${2:-}" "${3:-}" ;;
   help|--help|-h) cmd_help ;;
   *)         cmd_help ;;
 esac
